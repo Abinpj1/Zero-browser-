@@ -10,32 +10,48 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
+import android.util.Base64
 import android.view.*
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.webkit.*
 import android.widget.*
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.net.URL
 
 class MainActivity : AppCompatActivity() {
 
+    companion object {
+        const val HOME_INTERNAL_URL = "zero://home"
+    }
+
     data class TabItem(
         val id: Long = System.nanoTime(),
         val webView: WebView,
         val isPrivate: Boolean = false,
-        var title: String = "New Tab",
-        var url: String = ""
+        var title: String = "Home",
+        var url: String = HOME_INTERNAL_URL
+    )
+
+    data class BookmarkItem(
+        val title: String,
+        val url: String
     )
 
     private lateinit var adBlock: AdBlockEngine
     private lateinit var webContainer: FrameLayout
+    private lateinit var topBar: LinearLayout
+    private lateinit var bottomBar: LinearLayout
     private lateinit var urlBar: EditText
     private lateinit var progressBar: ProgressBar
     private lateinit var tabCountBtn: TextView
@@ -44,6 +60,7 @@ class MainActivity : AppCompatActivity() {
     private val tabs = mutableListOf<TabItem>()
     private var activeIndex = 0
     private var lastTouchTime = 0L
+    private var barsVisible = true
 
     private val prefs by lazy { getSharedPreferences("zero_prefs", MODE_PRIVATE) }
 
@@ -64,14 +81,45 @@ class MainActivity : AppCompatActivity() {
         get() = prefs.getBoolean("lock_private", false)
         set(v) = prefs.edit().putBoolean("lock_private", v).apply()
 
+    private var homeBgStyle
+        get() = prefs.getString("home_bg_style", "midnight") ?: "midnight"
+        set(v) = prefs.edit().putString("home_bg_style", v).apply()
+
+    private var homeBgCustomDataUrl
+        get() = prefs.getString("home_bg_custom", "") ?: ""
+        set(v) = prefs.edit().putString("home_bg_custom", v).apply()
+
     private var isPrivateUnlocked = false
+
+    // Gallery wallpaper picker for custom homepage background
+    private val pickWallpaperLauncher = registerForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            try {
+                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                if (bytes != null && bytes.size < 4_500_000) {
+                    val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                    val mime = contentResolver.getType(uri) ?: "image/jpeg"
+                    homeBgCustomDataUrl = "data:$mime;base64,$b64"
+                    homeBgStyle = "custom"
+                    reloadHomeTabs()
+                    Toast.makeText(this, "Homepage background updated", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this, "Pick an image under 4 MB", Toast.LENGTH_SHORT).show()
+                }
+            } catch (_: Exception) {
+                Toast.makeText(this, "Could not load image", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         adBlock = AdBlockEngine(this)
         buildMainUi()
 
-        val initialUrl = intent?.dataString ?: homeUrl()
+        val initialUrl = intent?.dataString ?: HOME_INTERNAL_URL
         createNewTab(initialUrl, isPrivate = false)
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -88,20 +136,22 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
-    private fun homeUrl() = "https://www.google.com"
-
     private fun buildMainUi() {
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+        val root = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#F2F4F7"))
         }
 
         // Top Floating Pill Address Bar
-        val topBar = LinearLayout(this).apply {
+        topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#F2F4F7"))
+            elevation = 8f
+        }
+
+        val topRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(24, 18, 24, 18)
-            setBackgroundColor(Color.parseColor("#F2F4F7"))
         }
 
         val pillContainer = LinearLayout(this).apply {
@@ -124,7 +174,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         urlBar = EditText(this).apply {
-            hint = "Search or enter URL"
+            hint = "Search Google or enter URL"
             textSize = 15f
             setTextColor(Color.parseColor("#111111"))
             setHintTextColor(Color.parseColor("#8E9299"))
@@ -133,6 +183,17 @@ class MainActivity : AppCompatActivity() {
             isSingleLine = true
             imeOptions = EditorInfo.IME_ACTION_GO
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnFocusChangeListener { _, hasFocus ->
+                pillContainer.animate()
+                    .scaleX(if (hasFocus) 1.02f else 1f)
+                    .scaleY(if (hasFocus) 1.02f else 1f)
+                    .setDuration(160)
+                    .setInterpolator(DecelerateInterpolator())
+                    .start()
+                if (hasFocus && text.toString() == HOME_INTERNAL_URL) {
+                    setText("")
+                }
+            }
             setOnEditorActionListener { _, actionId, _ ->
                 if (actionId == EditorInfo.IME_ACTION_GO) {
                     loadInput(text.toString())
@@ -146,13 +207,13 @@ class MainActivity : AppCompatActivity() {
             text = "🛡"
             textSize = 16f
             setPadding(12, 8, 8, 8)
-            setOnClickListener { openHyperSettingsDialog() }
+            attachBounceClick { openHyperSettingsDialog() }
         }
 
         pillContainer.addView(engineBadge)
         pillContainer.addView(urlBar)
         pillContainer.addView(shieldQuickBtn)
-        topBar.addView(pillContainer)
+        topRow.addView(pillContainer)
 
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 6)
@@ -160,12 +221,18 @@ class MainActivity : AppCompatActivity() {
             max = 100
         }
 
+        topBar.addView(topRow)
+        topBar.addView(progressBar)
+
         webContainer = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
         }
 
         // Bottom Bar
-        val bottomBar = LinearLayout(this).apply {
+        bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             setBackgroundColor(Color.WHITE)
@@ -181,7 +248,7 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             setPadding(0, 12, 0, 12)
-            setOnClickListener { onClick() }
+            attachBounceClick(onClick)
         }
 
         tabCountBtn = TextView(this).apply {
@@ -192,7 +259,7 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
             background = roundBorderBg(Color.TRANSPARENT, Color.parseColor("#111111"), 16f, 4)
             layoutParams = LinearLayout.LayoutParams(72, 72)
-            setOnClickListener { openTabSwitcherDialog() }
+            attachBounceClick { openTabSwitcherDialog() }
         }
 
         val tabWrapper = FrameLayout(this).apply {
@@ -202,25 +269,136 @@ class MainActivity : AppCompatActivity() {
 
         bottomBar.addView(navIcon("‹") { currentTab()?.webView?.takeIf { it.canGoBack() }?.goBack() })
         bottomBar.addView(navIcon("›") { currentTab()?.webView?.takeIf { it.canGoForward() }?.goForward() })
-        bottomBar.addView(navIcon("⌂") { currentTab()?.webView?.loadUrl(homeUrl()) })
+        bottomBar.addView(navIcon("⌂") { currentTab()?.let { loadUrlInTab(it, HOME_INTERNAL_URL) } })
         bottomBar.addView(tabWrapper)
         bottomBar.addView(navIcon("☰") { openHyperSettingsDialog() })
 
-        root.addView(topBar)
-        root.addView(progressBar)
         root.addView(webContainer)
-        root.addView(bottomBar)
+        root.addView(
+            topBar,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP)
+        )
+        root.addView(
+            bottomBar,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM)
+        )
         setContentView(root)
+
+        root.post {
+            webContainer.setPadding(0, topBar.height, 0, bottomBar.height)
+        }
+    }
+
+    private fun View.attachBounceClick(action: () -> Unit) {
+        setOnClickListener {
+            animate().scaleX(0.84f).scaleY(0.84f).setDuration(75).withEndAction {
+                animate().scaleX(1f).scaleY(1f).setDuration(150)
+                    .setInterpolator(OvershootInterpolator(2.2f)).start()
+                action()
+            }.start()
+        }
+    }
+
+    private fun setBarsVisible(show: Boolean) {
+        if (barsVisible == show) return
+        barsVisible = show
+
+        val topTarget = if (show) 0f else -topBar.height.toFloat()
+        val bottomTarget = if (show) 0f else bottomBar.height.toFloat()
+        val interp = DecelerateInterpolator()
+
+        topBar.animate()
+            .translationY(topTarget)
+            .alpha(if (show) 1f else 0.9f)
+            .setDuration(200)
+            .setInterpolator(interp)
+            .start()
+
+        bottomBar.animate()
+            .translationY(bottomTarget)
+            .alpha(if (show) 1f else 0.9f)
+            .setDuration(200)
+            .setInterpolator(interp)
+            .start()
+
+        if (show) {
+            webContainer.setPadding(0, topBar.height, 0, bottomBar.height)
+        } else {
+            webContainer.setPadding(0, 0, 0, 0)
+        }
+    }
+
+    // JavaScript bridge for custom Bookmark Home Page
+    inner class ZeroHomeBridge {
+        @JavascriptInterface
+        fun openUrl(url: String) {
+            runOnUiThread { loadInput(url) }
+        }
+
+        @JavascriptInterface
+        fun addBookmark(title: String, url: String) {
+            runOnUiThread {
+                val normalized = normalizeUrl(url)
+                if (normalized == HOME_INTERNAL_URL) return@runOnUiThread
+                val cleanTitle = title.trim().ifEmpty {
+                    Uri.parse(normalized).host?.removePrefix("www.") ?: "Site"
+                }
+                val list = getBookmarks().toMutableList()
+                list.add(BookmarkItem(cleanTitle, normalized))
+                saveBookmarks(list)
+                reloadHomeTabs()
+            }
+        }
+
+        @JavascriptInterface
+        fun removeBookmark(index: Int) {
+            runOnUiThread {
+                val list = getBookmarks().toMutableList()
+                if (index in list.indices) {
+                    list.removeAt(index)
+                    saveBookmarks(list)
+                    reloadHomeTabs()
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun pickWallpaper() {
+            runOnUiThread { pickWallpaperLauncher.launch("image/*") }
+        }
+
+        @JavascriptInterface
+        fun cycleTheme() {
+            runOnUiThread {
+                val order = listOf("midnight", "aurora", "sunset", "amoled")
+                val next = order[(order.indexOf(homeBgStyle) + 1) % order.size]
+                homeBgStyle = next
+                reloadHomeTabs()
+            }
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     private fun createNewTab(url: String, isPrivate: Boolean) {
         val wv = WebView(this).apply {
             setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            addJavascriptInterface(ZeroHomeBridge(), "ZeroHome")
+
             setOnTouchListener { _, event ->
                 if (event.action == MotionEvent.ACTION_UP) lastTouchTime = System.currentTimeMillis()
                 false
             }
+            setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
+                val dy = scrollY - oldScrollY
+                if (scrollY <= 10) {
+                    setBarsVisible(true)
+                } else if (dy > 26 && !urlBar.hasFocus()) {
+                    setBarsVisible(false)
+                } else if (dy < -26) {
+                    setBarsVisible(true)
+                }
+            }
+
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
@@ -248,7 +426,10 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 override fun onReceivedTitle(view: WebView?, title: String?) {
-                    tabs.find { it.webView == view }?.title = title ?: "Tab"
+                    val t = tabs.find { it.webView == view }
+                    if (t != null && t.url != HOME_INTERNAL_URL) {
+                        t.title = title ?: "Tab"
+                    }
                 }
 
                 override fun onCreateWindow(
@@ -268,14 +449,27 @@ class MainActivity : AppCompatActivity() {
             webViewClient = object : WebViewClient() {
                 override fun onPageStarted(view: WebView?, pageUrl: String?, favicon: Bitmap?) {
                     val tab = tabs.find { it.webView == view }
-                    tab?.url = pageUrl ?: ""
-                    if (currentTab()?.webView == view && !urlBar.hasFocus()) {
-                        urlBar.setText(if (isPrivate) "🕶 ${pageUrl ?: ""}" else (pageUrl ?: ""))
+                    val actualUrl = if (pageUrl == "about:blank" && tab?.url == HOME_INTERNAL_URL) {
+                        HOME_INTERNAL_URL
+                    } else {
+                        pageUrl ?: ""
+                    }
+                    tab?.url = actualUrl
+
+                    if (currentTab()?.webView == view) {
+                        setBarsVisible(true)
+                        if (!urlBar.hasFocus()) {
+                            val display = if (actualUrl == HOME_INTERNAL_URL) "" else actualUrl
+                            urlBar.setText(if (isPrivate && display.isNotEmpty()) "🕶 $display" else display)
+                        }
                     }
                 }
 
                 override fun onPageFinished(view: WebView?, pageUrl: String?) {
-                    if (adBlockOn) view?.evaluateJavascript(adBlock.cosmeticCss, null)
+                    val tab = tabs.find { it.webView == view }
+                    if (adBlockOn && tab?.url != HOME_INTERNAL_URL) {
+                        view?.evaluateJavascript(adBlock.cosmeticCss, null)
+                    }
                 }
 
                 override fun shouldOverrideUrlLoading(
@@ -285,7 +479,6 @@ class MainActivity : AppCompatActivity() {
                     val targetUri = request?.url ?: return false
                     val scheme = targetUri.scheme?.lowercase() ?: return false
 
-                    // Block non-http external intent hijacks unless tapped recently
                     if (scheme != "http" && scheme != "https") {
                         if (popupBlockOn && System.currentTimeMillis() - lastTouchTime > 1200) {
                             adBlock.recordPopupBlocked()
@@ -299,7 +492,6 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
 
-                    // Block automatic cross-domain popup/ad redirects without user gesture
                     if (popupBlockOn && !request.hasGesture() && System.currentTimeMillis() - lastTouchTime > 1200) {
                         val currentHost = Uri.parse(view?.url ?: "").host ?: ""
                         val newHost = targetUri.host ?: ""
@@ -329,7 +521,29 @@ class MainActivity : AppCompatActivity() {
         val tab = TabItem(webView = wv, isPrivate = isPrivate, url = url)
         tabs.add(tab)
         switchToTab(tabs.lastIndex)
-        wv.loadUrl(url)
+        loadUrlInTab(tab, url)
+    }
+
+    private fun loadUrlInTab(tab: TabItem, targetUrl: String) {
+        if (targetUrl == HOME_INTERNAL_URL) {
+            tab.url = HOME_INTERNAL_URL
+            tab.title = "Home"
+            if (currentTab() == tab) urlBar.setText("")
+            tab.webView.loadDataWithBaseURL(
+                "https://zero.home/",
+                buildHomeHtml(),
+                "text/html",
+                "UTF-8",
+                HOME_INTERNAL_URL
+            )
+        } else {
+            tab.url = targetUrl
+            tab.webView.loadUrl(targetUrl)
+        }
+    }
+
+    private fun reloadHomeTabs() {
+        tabs.filter { it.url == HOME_INTERNAL_URL }.forEach { loadUrlInTab(it, HOME_INTERNAL_URL) }
     }
 
     private fun switchToTab(index: Int) {
@@ -343,16 +557,27 @@ class MainActivity : AppCompatActivity() {
             return
         }
         activeIndex = index
+        setBarsVisible(true)
         webContainer.removeAllViews()
+        target.webView.alpha = 0f
+        target.webView.translationY = 14f
         webContainer.addView(
             target.webView,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
         )
+        target.webView.animate()
+            .alpha(1f)
+            .translationY(0f)
+            .setDuration(180)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
+
         window.setFlags(
             if (target.isPrivate) WindowManager.LayoutParams.FLAG_SECURE else 0,
             WindowManager.LayoutParams.FLAG_SECURE
         )
-        urlBar.setText(if (target.isPrivate) "🕶 ${target.url}" else target.url)
+        val display = if (target.url == HOME_INTERNAL_URL) "" else target.url
+        urlBar.setText(if (target.isPrivate && display.isNotEmpty()) "🕶 $display" else display)
         tabCountBtn.text = tabs.size.toString()
     }
 
@@ -361,7 +586,7 @@ class MainActivity : AppCompatActivity() {
         val removed = tabs.removeAt(index)
         removed.webView.destroy()
         if (tabs.isEmpty()) {
-            createNewTab(homeUrl(), isPrivate = false)
+            createNewTab(HOME_INTERNAL_URL, isPrivate = false)
         } else {
             switchToTab((index - 1).coerceAtLeast(0))
         }
@@ -369,14 +594,236 @@ class MainActivity : AppCompatActivity() {
 
     private fun currentTab(): TabItem? = tabs.getOrNull(activeIndex)
 
-    private fun loadInput(raw: String) {
+    private fun normalizeUrl(raw: String): String {
         val clean = raw.removePrefix("🕶 ").trim()
-        val url = when {
+        return when {
+            clean.isEmpty() -> HOME_INTERNAL_URL
+            clean == HOME_INTERNAL_URL -> HOME_INTERNAL_URL
             clean.startsWith("http://") || clean.startsWith("https://") -> clean
             clean.contains(".") && !clean.contains(" ") -> "https://$clean"
             else -> "https://www.google.com/search?q=${Uri.encode(clean)}"
         }
-        currentTab()?.webView?.loadUrl(url)
+    }
+
+    private fun loadInput(raw: String) {
+        val tab = currentTab() ?: return
+        loadUrlInTab(tab, normalizeUrl(raw))
+    }
+
+    // Bookmarks Storage (Empty by default so user adds their own sources)
+    private fun getBookmarks(): List<BookmarkItem> {
+        val raw = prefs.getString("bookmarks_json", "[]") ?: "[]"
+        return try {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).map { idx ->
+                val obj = arr.getJSONObject(idx)
+                BookmarkItem(obj.getString("title"), obj.getString("url"))
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun saveBookmarks(list: List<BookmarkItem>) {
+        val arr = JSONArray()
+        list.forEach {
+            arr.put(JSONObject().apply {
+                put("title", it.title)
+                put("url", it.url)
+            })
+        }
+        prefs.edit().putString("bookmarks_json", arr.toString()).apply()
+    }
+
+    private fun buildHomeHtml(): String {
+        val bgCss = when {
+            homeBgStyle == "custom" && homeBgCustomDataUrl.isNotEmpty() ->
+                "background: linear-gradient(rgba(10,12,18,0.42), rgba(10,12,18,0.62)), url('$homeBgCustomDataUrl') center/cover no-repeat fixed;"
+            homeBgStyle == "aurora" ->
+                "background: linear-gradient(145deg, #0f2027 0%, #203a43 50%, #2c5364 100%);"
+            homeBgStyle == "sunset" ->
+                "background: linear-gradient(145deg, #1f1135 0%, #4b1d52 55%, #8a2c52 100%);"
+            homeBgStyle == "amoled" ->
+                "background: #000000;"
+            else ->
+                "background: radial-gradient(circle at top right, #1e293b, #0f172a 65%, #090d16 100%);"
+        }
+
+        val cardsHtml = StringBuilder()
+        getBookmarks().forEachIndexed { idx, bm ->
+            val safeTitle = bm.title.replace("<", "&lt;").replace(">", "&gt;")
+            val safeUrl = bm.url.replace("'", "\\'")
+            val initial = safeTitle.firstOrNull()?.uppercaseChar() ?: 'Z'
+            val delayMs = (idx * 35).coerceAtMost(280)
+            cardsHtml.append(
+                """
+                <div class="card" style="animation-delay:${delayMs}ms" onclick="ZeroHome.openUrl('$safeUrl')">
+                    <button class="del" onclick="event.stopPropagation(); ZeroHome.removeBookmark($idx)">✕</button>
+                    <div class="icon">$initial</div>
+                    <div class="label">$safeTitle</div>
+                </div>
+                """.trimIndent()
+            )
+        }
+
+        return """
+        <!DOCTYPE html>
+        <html>
+        <head>
+        <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+        <style>
+            * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+            body {
+                margin: 0; padding: 26px 20px 60px;
+                min-height: 100vh;
+                font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+                color: #ffffff;
+                $bgCss
+                animation: pageEnter 0.3s cubic-bezier(0.22, 1, 0.36, 1);
+            }
+            @keyframes pageEnter {
+                from { opacity: 0; transform: translateY(10px); }
+                to { opacity: 1; transform: translateY(0); }
+            }
+            @keyframes popCard {
+                from { opacity: 0; transform: scale(0.9); }
+                to { opacity: 1; transform: scale(1); }
+            }
+            .top-actions {
+                display: flex; justify-content: flex-end; gap: 10px; margin-bottom: 24px;
+            }
+            .chip {
+                background: rgba(255,255,255,0.14); backdrop-filter: blur(12px);
+                border: 1px solid rgba(255,255,255,0.18); color: #fff;
+                padding: 8px 14px; border-radius: 20px; font-size: 12px; font-weight: 600;
+                transition: transform 0.14s ease;
+            }
+            .chip:active { transform: scale(0.92); }
+            .brand {
+                text-align: center; margin: 14px 0 26px;
+            }
+            .brand h1 {
+                margin: 0; font-size: 30px; font-weight: 800; letter-spacing: 1px;
+            }
+            .brand p {
+                margin: 5px 0 0; font-size: 12px; color: rgba(255,255,255,0.68);
+            }
+            .search-box {
+                display: flex; align-items: center;
+                background: rgba(255,255,255,0.15); backdrop-filter: blur(16px);
+                border: 1px solid rgba(255,255,255,0.22);
+                border-radius: 28px; padding: 6px 14px; margin-bottom: 30px;
+                transition: transform 0.16s ease, border-color 0.16s ease;
+            }
+            .search-box:focus-within {
+                transform: scale(1.015);
+                border-color: rgba(255,255,255,0.45);
+            }
+            .search-box input {
+                flex: 1; background: transparent; border: none; outline: none;
+                color: #fff; font-size: 15px; padding: 10px 8px;
+            }
+            .search-box input::placeholder { color: rgba(255,255,255,0.65); }
+            .search-box button {
+                background: #24C16B; border: none; color: #fff; font-weight: 700;
+                padding: 9px 16px; border-radius: 20px; font-size: 13px;
+            }
+            .grid {
+                display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px;
+            }
+            .card {
+                position: relative;
+                background: rgba(255,255,255,0.12); backdrop-filter: blur(12px);
+                border: 1px solid rgba(255,255,255,0.16);
+                border-radius: 20px; padding: 14px 6px 12px;
+                display: flex; flex-direction: column; align-items: center;
+                animation: popCard 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
+                transition: transform 0.14s ease;
+            }
+            .card:active { transform: scale(0.91); }
+            .icon {
+                width: 44px; height: 44px; border-radius: 15px;
+                background: rgba(255,255,255,0.2);
+                display: flex; align-items: center; justify-content: center;
+                font-size: 19px; font-weight: 800; margin-bottom: 8px;
+            }
+            .label {
+                font-size: 11px; font-weight: 600; text-align: center;
+                white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%;
+            }
+            .del {
+                position: absolute; top: 4px; right: 5px;
+                background: transparent; border: none; color: rgba(255,255,255,0.55);
+                font-size: 10px; padding: 2px 4px;
+            }
+            .modal {
+                display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.65);
+                align-items: center; justify-content: center; padding: 24px;
+                animation: pageEnter 0.18s ease;
+            }
+            .modal-card {
+                background: #181c24; border-radius: 24px; padding: 22px; width: 100%; max-width: 340px;
+                border: 1px solid rgba(255,255,255,0.15);
+            }
+            .modal-card h3 { margin: 0 0 14px; font-size: 17px; }
+            .modal-card input {
+                width: 100%; padding: 12px; margin-bottom: 12px; border-radius: 14px;
+                border: 1px solid rgba(255,255,255,0.18); background: rgba(255,255,255,0.08);
+                color: #fff; font-size: 14px; outline: none;
+            }
+            .modal-actions { display: flex; gap: 10px; justify-content: flex-end; }
+            .modal-actions button {
+                padding: 10px 16px; border-radius: 14px; border: none; font-weight: 700;
+            }
+        </style>
+        </head>
+        <body>
+            <div class="top-actions">
+                <div class="chip" onclick="ZeroHome.cycleTheme()">🎨 Theme</div>
+                <div class="chip" onclick="ZeroHome.pickWallpaper()">🖼 Wallpaper</div>
+            </div>
+
+            <div class="brand">
+                <h1>ZERO</h1>
+                <p>Immersive • Lightweight • Fast</p>
+            </div>
+
+            <form class="search-box" onsubmit="event.preventDefault(); ZeroHome.openUrl(document.getElementById('q').value);">
+                <input id="q" type="text" placeholder="Search Google or enter URL..." autocomplete="off">
+                <button type="submit">Go</button>
+            </form>
+
+            <div class="grid">
+                $cardsHtml
+                <div class="card" onclick="document.getElementById('addModal').style.display='flex'">
+                    <div class="icon">+</div>
+                    <div class="label">Add Site</div>
+                </div>
+            </div>
+
+            <div id="addModal" class="modal" onclick="if(event.target===this)this.style.display='none'">
+                <div class="modal-card">
+                    <h3>Add Homepage Shortcut</h3>
+                    <input id="bmTitle" type="text" placeholder="Name (e.g. Manga)">
+                    <input id="bmUrl" type="text" placeholder="Site URL (e.g. atsu.moe)">
+                    <div class="modal-actions">
+                        <button style="background:#2c323f;color:#fff" onclick="document.getElementById('addModal').style.display='none'">Cancel</button>
+                        <button style="background:#24C16B;color:#fff" onclick="saveNewBm()">Save</button>
+                    </div>
+                </div>
+            </div>
+
+            <script>
+                function saveNewBm() {
+                    const t = document.getElementById('bmTitle').value;
+                    const u = document.getElementById('bmUrl').value;
+                    if (!u.trim()) return;
+                    ZeroHome.addBookmark(t, u);
+                }
+            </script>
+        </body>
+        </html>
+        """.trimIndent()
     }
 
     // HyperOS / MIUI-Style Privacy & Settings Dialog
@@ -390,7 +837,6 @@ class MainActivity : AppCompatActivity() {
             setPadding(40, 36, 40, 60)
         }
 
-        // Top Header
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -404,7 +850,7 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
             background = roundBg(Color.WHITE, 45f)
             layoutParams = LinearLayout.LayoutParams(96, 96)
-            setOnClickListener { dialog.dismiss() }
+            attachBounceClick { dialog.dismiss() }
         }
         val titleTv = TextView(this).apply {
             text = "Privacy & Settings"
@@ -487,6 +933,28 @@ class MainActivity : AppCompatActivity() {
             row.addView(valTv)
             return Pair(row, valTv)
         }
+
+        // HOMEPAGE CARD
+        sectionHeader("HOMEPAGE")
+        val homeCard = hyperCard().apply {
+            addView(valueRow("Add current page to Home", "Bookmark") {
+                val tab = currentTab()
+                if (tab != null && tab.url.startsWith("http")) {
+                    val list = getBookmarks().toMutableList()
+                    list.add(BookmarkItem(tab.title.take(18), tab.url))
+                    saveBookmarks(list)
+                    reloadHomeTabs()
+                    Toast.makeText(this@MainActivity, "Added to Home bookmarks", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this@MainActivity, "Open a website first", Toast.LENGTH_SHORT).show()
+                }
+            }.first)
+            addView(valueRow("Homepage background", "Pick from gallery") {
+                dialog.dismiss()
+                pickWallpaperLauncher.launch("image/*")
+            }.first)
+        }
+        page.addView(homeCard)
 
         // BLOCKING CARD
         sectionHeader("BLOCKING")
@@ -571,11 +1039,11 @@ class MainActivity : AppCompatActivity() {
         sectionHeader("ABOUT")
         lateinit var updateStatusTv: TextView
         val aboutCard = hyperCard().apply {
-            addView(valueRow("Browser", "Zero Browser v1.0.0").first)
+            addView(valueRow("Browser", "Zero Browser v1.1.0").first)
             addView(valueRow("Developer", "GUM SEI").first)
             addView(valueRow("GitHub", "github.com/Abinpj1") {
                 dialog.dismiss()
-                currentTab()?.webView?.loadUrl("https://github.com/Abinpj1")
+                currentTab()?.let { loadUrlInTab(it, "https://github.com/Abinpj1") }
             }.first)
             val (updRow, updTv) = valueRow("Check for updates", "Tap to check") {
                 updateStatusTv.text = "Checking..."
@@ -584,7 +1052,7 @@ class MainActivity : AppCompatActivity() {
                         updateStatusTv.text = msg
                         if (releaseUrl != null) {
                             dialog.dismiss()
-                            currentTab()?.webView?.loadUrl(releaseUrl)
+                            currentTab()?.let { loadUrlInTab(it, releaseUrl) }
                         }
                     }
                 }
@@ -626,9 +1094,9 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
             background = roundBg(Color.parseColor("#111111"), 32f)
             setPadding(28, 14, 28, 14)
-            setOnClickListener {
+            attachBounceClick {
                 dialog.dismiss()
-                createNewTab(homeUrl(), isPrivate = false)
+                createNewTab(HOME_INTERNAL_URL, isPrivate = false)
             }
         }
         val privateBtn = TextView(this).apply {
@@ -638,9 +1106,9 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.parseColor("#111111"))
             background = roundBg(Color.WHITE, 32f)
             setPadding(28, 14, 28, 14)
-            setOnClickListener {
+            attachBounceClick {
                 dialog.dismiss()
-                createNewTab(homeUrl(), isPrivate = true)
+                createNewTab(HOME_INTERNAL_URL, isPrivate = true)
             }
         }
         topRow.addView(title)
@@ -724,12 +1192,12 @@ class MainActivity : AppCompatActivity() {
             try {
                 val jsonText = URL("https://api.github.com/repos/Abinpj1/Zero-browser-/releases/latest").readText()
                 val obj = JSONObject(jsonText)
-                val tag = obj.optString("tag_name", "v1.0.0")
+                val tag = obj.optString("tag_name", "v1.1.0")
                 val htmlUrl = obj.optString("html_url", "https://github.com/Abinpj1/Zero-browser-/releases")
-                if (tag != "v1.0.0" && tag != "1.0.0") {
+                if (tag != "v1.1.0" && tag != "1.1.0") {
                     onResult("New: $tag (Opening...)", htmlUrl)
                 } else {
-                    onResult("Up to date (v1.0.0)", null)
+                    onResult("Up to date (v1.1.0)", null)
                 }
             } catch (_: Exception) {
                 onResult("No releases published yet", null)
