@@ -33,6 +33,7 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         const val HOME_INTERNAL_URL = "zero://home"
+        const val HOME_BASE_URL = "https://zero.home/"
     }
 
     data class TabItem(
@@ -56,12 +57,18 @@ class MainActivity : AppCompatActivity() {
     private lateinit var progressBar: ProgressBar
     private lateinit var tabCountBtn: TextView
     private lateinit var engineBadge: TextView
+    private lateinit var refreshPill: TextView
 
     private val tabs = mutableListOf<TabItem>()
     private var activeIndex = 0
     private var lastTouchTime = 0L
     private var lastBarToggleTime = 0L
     private var barsVisible = true
+
+    // Pull-to-refresh tracking
+    private var pullStartY = 0f
+    private var isPullingRefresh = false
+    private var pullReadyToTrigger = false
 
     private val prefs by lazy { getSharedPreferences("zero_prefs", MODE_PRIVATE) }
 
@@ -82,15 +89,17 @@ class MainActivity : AppCompatActivity() {
         get() = prefs.getBoolean("lock_private", false)
         set(v) = prefs.edit().putBoolean("lock_private", v).apply()
 
-    private var homeBgStyle
-        get() = prefs.getString("home_bg_style", "midnight") ?: "midnight"
-        set(v) = prefs.edit().putString("home_bg_style", v).apply()
-
     private var homeBgCustomDataUrl
         get() = prefs.getString("home_bg_custom", "") ?: ""
         set(v) = prefs.edit().putString("home_bg_custom", v).apply()
 
     private var isPrivateUnlocked = false
+
+    private fun isHomeUrl(u: String?): Boolean {
+        if (u.isNullOrBlank()) return false
+        val clean = u.trimEnd('/')
+        return clean == HOME_INTERNAL_URL || clean == HOME_BASE_URL.trimEnd('/')
+    }
 
     private val pickWallpaperLauncher = registerForActivityResult(
         ActivityResultContracts.GetContent()
@@ -102,9 +111,8 @@ class MainActivity : AppCompatActivity() {
                     val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
                     val mime = contentResolver.getType(uri) ?: "image/jpeg"
                     homeBgCustomDataUrl = "data:$mime;base64,$b64"
-                    homeBgStyle = "custom"
                     reloadHomeTabs()
-                    Toast.makeText(this, "Homepage background updated", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "Homepage wallpaper updated", Toast.LENGTH_SHORT).show()
                 } else {
                     Toast.makeText(this, "Pick an image under 4 MB", Toast.LENGTH_SHORT).show()
                 }
@@ -178,7 +186,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.parseColor("#111111"))
             setHintTextColor(Color.parseColor("#8E9299"))
             setBackgroundColor(Color.TRANSPARENT)
-            setPadding(24, 16, 16, 16)
+            setPadding(24, 16, 12, 16)
             isSingleLine = true
             imeOptions = EditorInfo.IME_ACTION_GO
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -189,7 +197,7 @@ class MainActivity : AppCompatActivity() {
                     .setDuration(160)
                     .setInterpolator(DecelerateInterpolator())
                     .start()
-                if (hasFocus && text.toString() == HOME_INTERNAL_URL) {
+                if (hasFocus && isHomeUrl(text.toString())) {
                     setText("")
                 }
             }
@@ -202,15 +210,32 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        val reloadQuickBtn = TextView(this).apply {
+            text = "↻"
+            textSize = 18f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#333333"))
+            setPadding(12, 8, 12, 8)
+            attachBounceClick {
+                val tab = currentTab() ?: return@attachBounceClick
+                if (isHomeUrl(tab.url)) {
+                    loadUrlInTab(tab, HOME_INTERNAL_URL)
+                } else {
+                    tab.webView.reload()
+                }
+            }
+        }
+
         val shieldQuickBtn = TextView(this).apply {
             text = "🛡"
             textSize = 16f
-            setPadding(12, 8, 8, 8)
+            setPadding(10, 8, 8, 8)
             attachBounceClick { openHyperSettingsDialog() }
         }
 
         pillContainer.addView(engineBadge)
         pillContainer.addView(urlBar)
+        pillContainer.addView(reloadQuickBtn)
         pillContainer.addView(shieldQuickBtn)
         topRow.addView(pillContainer)
 
@@ -228,6 +253,19 @@ class MainActivity : AppCompatActivity() {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
+        }
+
+        refreshPill = TextView(this).apply {
+            text = "↓ Pull to refresh"
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            background = roundBg(Color.parseColor("#181C24"), 44f)
+            elevation = 14f
+            setPadding(34, 18, 34, 18)
+            alpha = 0f
+            translationY = 0f
+            visibility = View.GONE
         }
 
         bottomBar = LinearLayout(this).apply {
@@ -273,6 +311,14 @@ class MainActivity : AppCompatActivity() {
 
         root.addView(webContainer)
         root.addView(
+            refreshPill,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            )
+        )
+        root.addView(
             topBar,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP)
         )
@@ -296,7 +342,6 @@ class MainActivity : AppCompatActivity() {
     private fun setBarsVisible(show: Boolean, force: Boolean = false) {
         if (barsVisible == show) return
         val now = System.currentTimeMillis()
-        // Cooldown prevents scroll momentum from bouncing the bars open/shut rapidly
         if (!force && now - lastBarToggleTime < 260L) return
         lastBarToggleTime = now
         barsVisible = show
@@ -315,6 +360,17 @@ class MainActivity : AppCompatActivity() {
             .translationY(bottomTarget)
             .setDuration(200)
             .setInterpolator(interp)
+            .start()
+    }
+
+    private fun resetPullIndicator() {
+        isPullingRefresh = false
+        pullReadyToTrigger = false
+        refreshPill.animate()
+            .translationY(topBar.height.toFloat() - 30f)
+            .alpha(0f)
+            .setDuration(180)
+            .withEndAction { refreshPill.visibility = View.GONE }
             .start()
     }
 
@@ -344,13 +400,17 @@ class MainActivity : AppCompatActivity() {
         fun addBookmark(title: String, url: String) {
             runOnUiThread {
                 val normalized = normalizeUrl(url)
-                if (normalized == HOME_INTERNAL_URL) return@runOnUiThread
+                if (isHomeUrl(normalized)) return@runOnUiThread
                 val cleanTitle = title.trim().ifEmpty {
                     Uri.parse(normalized).host?.removePrefix("www.") ?: "Site"
                 }
                 val list = getBookmarks().toMutableList()
-                list.add(BookmarkItem(cleanTitle, normalized))
-                saveBookmarks(list)
+                // Prevent duplicate bookmarks for the same URL
+                val alreadyExists = list.any { it.url.trimEnd('/').equals(normalized.trimEnd('/'), ignoreCase = true) }
+                if (!alreadyExists) {
+                    list.add(BookmarkItem(cleanTitle, normalized))
+                    saveBookmarks(list)
+                }
                 reloadHomeTabs()
             }
         }
@@ -371,16 +431,6 @@ class MainActivity : AppCompatActivity() {
         fun pickWallpaper() {
             runOnUiThread { pickWallpaperLauncher.launch("image/*") }
         }
-
-        @JavascriptInterface
-        fun cycleTheme() {
-            runOnUiThread {
-                val order = listOf("midnight", "aurora", "sunset", "amoled")
-                val next = order[(order.indexOf(homeBgStyle) + 1) % order.size]
-                homeBgStyle = next
-                reloadHomeTabs()
-            }
-        }
     }
 
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
@@ -389,9 +439,55 @@ class MainActivity : AppCompatActivity() {
             addJavascriptInterface(ZeroHomeBridge(), "ZeroHome")
 
             setOnTouchListener { _, event ->
-                if (event.action == MotionEvent.ACTION_UP) lastTouchTime = System.currentTimeMillis()
+                val tabUrl = currentTab()?.url ?: ""
+                val canPull = !isHomeUrl(tabUrl) && tabUrl.startsWith("http") && scrollY == 0
+
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        pullStartY = event.rawY
+                        isPullingRefresh = canPull
+                        pullReadyToTrigger = false
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        if (scrollY > 0 && isPullingRefresh) {
+                            resetPullIndicator()
+                        } else if (isPullingRefresh && scrollY == 0) {
+                            val deltaY = event.rawY - pullStartY
+                            if (deltaY > 36f) {
+                                val pullDistance = ((deltaY - 36f) * 0.45f).coerceAtMost(130f)
+                                if (refreshPill.visibility != View.VISIBLE) {
+                                    refreshPill.visibility = View.VISIBLE
+                                }
+                                refreshPill.translationY = topBar.height.toFloat() + pullDistance - 24f
+                                refreshPill.alpha = (pullDistance / 75f).coerceIn(0f, 1f)
+
+                                val ready = deltaY > 210f
+                                if (ready != pullReadyToTrigger) {
+                                    pullReadyToTrigger = ready
+                                    refreshPill.text = if (ready) "↻ Release to refresh" else "↓ Pull to refresh"
+                                    refreshPill.background = roundBg(
+                                        if (ready) Color.parseColor("#24C16B") else Color.parseColor("#181C24"),
+                                        44f
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        if (event.actionMasked == MotionEvent.ACTION_UP) {
+                            lastTouchTime = System.currentTimeMillis()
+                            if (isPullingRefresh && pullReadyToTrigger && scrollY == 0) {
+                                reload()
+                            }
+                        }
+                        if (isPullingRefresh || refreshPill.visibility == View.VISIBLE) {
+                            resetPullIndicator()
+                        }
+                    }
+                }
                 false
             }
+
             setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
                 val dy = scrollY - oldScrollY
                 if (scrollY <= 16) {
@@ -427,14 +523,14 @@ class MainActivity : AppCompatActivity() {
                         progressBar.visibility = if (newProgress < 100) View.VISIBLE else View.GONE
                         progressBar.progress = newProgress
                     }
-                    if (adBlockOn && newProgress in 20..60) {
+                    if (adBlockOn && newProgress in 20..60 && !isHomeUrl(currentTab()?.url)) {
                         view?.evaluateJavascript(adBlock.earlyShieldJs, null)
                     }
                 }
 
                 override fun onReceivedTitle(view: WebView?, title: String?) {
                     val t = tabs.find { it.webView == view }
-                    if (t != null && t.url != HOME_INTERNAL_URL) {
+                    if (t != null && !isHomeUrl(t.url)) {
                         t.title = title ?: "Tab"
                     }
                 }
@@ -456,21 +552,21 @@ class MainActivity : AppCompatActivity() {
             webViewClient = object : WebViewClient() {
                 override fun onPageStarted(view: WebView?, pageUrl: String?, favicon: Bitmap?) {
                     val tab = tabs.find { it.webView == view }
-                    val actualUrl = if (pageUrl == "about:blank" && tab?.url == HOME_INTERNAL_URL) {
+                    val actualUrl = if (pageUrl == "about:blank" || isHomeUrl(pageUrl) || (tab != null && isHomeUrl(tab.url) && pageUrl == HOME_BASE_URL)) {
                         HOME_INTERNAL_URL
                     } else {
                         pageUrl ?: ""
                     }
                     tab?.url = actualUrl
 
-                    if (adBlockOn && actualUrl != HOME_INTERNAL_URL) {
+                    if (adBlockOn && !isHomeUrl(actualUrl)) {
                         view?.evaluateJavascript(adBlock.earlyShieldJs, null)
                     }
 
                     if (currentTab()?.webView == view) {
                         setBarsVisible(true, force = true)
                         if (!urlBar.hasFocus()) {
-                            val display = if (actualUrl == HOME_INTERNAL_URL) "" else actualUrl
+                            val display = if (isHomeUrl(actualUrl)) "" else actualUrl
                             urlBar.setText(if (isPrivate && display.isNotEmpty()) "🕶 $display" else display)
                         }
                     }
@@ -478,7 +574,7 @@ class MainActivity : AppCompatActivity() {
 
                 override fun onPageFinished(view: WebView?, pageUrl: String?) {
                     val tab = tabs.find { it.webView == view }
-                    if (tab?.url != HOME_INTERNAL_URL) {
+                    if (!isHomeUrl(tab?.url) && !isHomeUrl(pageUrl)) {
                         injectSafeAreaPadding(view)
                         if (adBlockOn) {
                             view?.evaluateJavascript(adBlock.earlyShieldJs, null)
@@ -547,12 +643,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun loadUrlInTab(tab: TabItem, targetUrl: String) {
-        if (targetUrl == HOME_INTERNAL_URL) {
+        if (isHomeUrl(targetUrl)) {
             tab.url = HOME_INTERNAL_URL
             tab.title = "Home"
             if (currentTab() == tab) urlBar.setText("")
             tab.webView.loadDataWithBaseURL(
-                "https://zero.home/",
+                HOME_BASE_URL,
                 buildHomeHtml(),
                 "text/html",
                 "UTF-8",
@@ -565,7 +661,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun reloadHomeTabs() {
-        tabs.filter { it.url == HOME_INTERNAL_URL }.forEach { loadUrlInTab(it, HOME_INTERNAL_URL) }
+        tabs.filter { isHomeUrl(it.url) || isHomeUrl(it.webView.url) }
+            .forEach { loadUrlInTab(it, HOME_INTERNAL_URL) }
     }
 
     private fun switchToTab(index: Int) {
@@ -580,6 +677,7 @@ class MainActivity : AppCompatActivity() {
         }
         activeIndex = index
         setBarsVisible(true, force = true)
+        resetPullIndicator()
         webContainer.removeAllViews()
         target.webView.alpha = 0f
         webContainer.addView(
@@ -596,7 +694,7 @@ class MainActivity : AppCompatActivity() {
             if (target.isPrivate) WindowManager.LayoutParams.FLAG_SECURE else 0,
             WindowManager.LayoutParams.FLAG_SECURE
         )
-        val display = if (target.url == HOME_INTERNAL_URL) "" else target.url
+        val display = if (isHomeUrl(target.url)) "" else target.url
         urlBar.setText(if (target.isPrivate && display.isNotEmpty()) "🕶 $display" else display)
         tabCountBtn.text = tabs.size.toString()
     }
@@ -618,7 +716,7 @@ class MainActivity : AppCompatActivity() {
         val clean = raw.removePrefix("🕶 ").trim()
         return when {
             clean.isEmpty() -> HOME_INTERNAL_URL
-            clean == HOME_INTERNAL_URL -> HOME_INTERNAL_URL
+            isHomeUrl(clean) -> HOME_INTERNAL_URL
             clean.startsWith("http://") || clean.startsWith("https://") -> clean
             clean.contains(".") && !clean.contains(" ") -> "https://$clean"
             else -> "https://www.google.com/search?q=${Uri.encode(clean)}"
@@ -655,17 +753,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildHomeHtml(): String {
-        val bgCss = when {
-            homeBgStyle == "custom" && homeBgCustomDataUrl.isNotEmpty() ->
-                "background: linear-gradient(rgba(10,12,18,0.42), rgba(10,12,18,0.62)), url('$homeBgCustomDataUrl') center/cover no-repeat fixed;"
-            homeBgStyle == "aurora" ->
-                "background: linear-gradient(145deg, #0f2027 0%, #203a43 50%, #2c5364 100%);"
-            homeBgStyle == "sunset" ->
-                "background: linear-gradient(145deg, #1f1135 0%, #4b1d52 55%, #8a2c52 100%);"
-            homeBgStyle == "amoled" ->
-                "background: #000000;"
-            else ->
-                "background: radial-gradient(circle at top right, #1e293b, #0f172a 65%, #090d16 100%);"
+        val bgCss = if (homeBgCustomDataUrl.isNotEmpty()) {
+            "background: linear-gradient(rgba(10,12,18,0.42), rgba(10,12,18,0.62)), url('$homeBgCustomDataUrl') center/cover no-repeat fixed;"
+        } else {
+            "background: radial-gradient(circle at top right, #1e293b, #0f172a 65%, #090d16 100%);"
         }
 
         val cardsHtml = StringBuilder()
@@ -793,12 +884,13 @@ class MainActivity : AppCompatActivity() {
             .modal-actions { display: flex; gap: 10px; justify-content: flex-end; }
             .modal-actions button {
                 padding: 10px 16px; border-radius: 14px; border: none; font-weight: 700;
+                transition: transform 0.12s ease, opacity 0.12s ease;
             }
+            .modal-actions button:active { transform: scale(0.92); }
         </style>
         </head>
         <body>
             <div class="top-actions">
-                <div class="chip" onclick="ZeroHome.cycleTheme()">🎨 Theme</div>
                 <div class="chip" onclick="ZeroHome.pickWallpaper()">🖼 Wallpaper</div>
             </div>
 
@@ -814,29 +906,50 @@ class MainActivity : AppCompatActivity() {
 
             <div class="grid">
                 $cardsHtml
-                <div class="card" onclick="document.getElementById('addModal').style.display='flex'">
+                <div class="card" onclick="openAddModal()">
                     <div class="icon">+</div>
                     <div class="label">Add Site</div>
                 </div>
             </div>
 
-            <div id="addModal" class="modal" onclick="if(event.target===this)this.style.display='none'">
+            <div id="addModal" class="modal" onclick="if(event.target===this)closeAddModal()">
                 <div class="modal-card">
                     <h3>Add Homepage Shortcut</h3>
                     <input id="bmTitle" type="text" placeholder="Name (e.g. Manga)">
                     <input id="bmUrl" type="text" placeholder="Site URL (e.g. atsu.moe)">
                     <div class="modal-actions">
-                        <button style="background:#2c323f;color:#fff" onclick="document.getElementById('addModal').style.display='none'">Cancel</button>
-                        <button style="background:#24C16B;color:#fff" onclick="saveNewBm()">Save</button>
+                        <button style="background:#2c323f;color:#fff" onclick="closeAddModal()">Cancel</button>
+                        <button id="saveBmBtn" style="background:#24C16B;color:#fff" onclick="saveNewBm()">Save</button>
                     </div>
                 </div>
             </div>
 
             <script>
+                let isSavingBm = false;
+                function openAddModal() {
+                    isSavingBm = false;
+                    const btn = document.getElementById('saveBmBtn');
+                    btn.disabled = false;
+                    btn.style.opacity = '1';
+                    btn.textContent = 'Save';
+                    document.getElementById('bmTitle').value = '';
+                    document.getElementById('bmUrl').value = '';
+                    document.getElementById('addModal').style.display = 'flex';
+                }
+                function closeAddModal() {
+                    document.getElementById('addModal').style.display = 'none';
+                }
                 function saveNewBm() {
+                    if (isSavingBm) return;
                     const t = document.getElementById('bmTitle').value;
                     const u = document.getElementById('bmUrl').value;
                     if (!u.trim()) return;
+                    isSavingBm = true;
+                    const btn = document.getElementById('saveBmBtn');
+                    btn.disabled = true;
+                    btn.style.opacity = '0.6';
+                    btn.textContent = 'Saved ✓';
+                    closeAddModal();
                     ZeroHome.addBookmark(t, u);
                 }
             </script>
@@ -957,17 +1070,22 @@ class MainActivity : AppCompatActivity() {
         val homeCard = hyperCard().apply {
             addView(valueRow("Add current page to Home", "Bookmark") {
                 val tab = currentTab()
-                if (tab != null && tab.url.startsWith("http")) {
+                if (tab != null && !isHomeUrl(tab.url) && tab.url.startsWith("http")) {
                     val list = getBookmarks().toMutableList()
-                    list.add(BookmarkItem(tab.title.take(18), tab.url))
-                    saveBookmarks(list)
-                    reloadHomeTabs()
-                    Toast.makeText(this@MainActivity, "Added to Home bookmarks", Toast.LENGTH_SHORT).show()
+                    val alreadyExists = list.any { it.url.trimEnd('/').equals(tab.url.trimEnd('/'), ignoreCase = true) }
+                    if (!alreadyExists) {
+                        list.add(BookmarkItem(tab.title.take(18), tab.url))
+                        saveBookmarks(list)
+                        reloadHomeTabs()
+                        Toast.makeText(this@MainActivity, "Added to Home bookmarks", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(this@MainActivity, "Already bookmarked", Toast.LENGTH_SHORT).show()
+                    }
                 } else {
                     Toast.makeText(this@MainActivity, "Open a website first", Toast.LENGTH_SHORT).show()
                 }
             }.first)
-            addView(valueRow("Homepage background", "Pick from gallery") {
+            addView(valueRow("Homepage wallpaper", "Pick from gallery") {
                 dialog.dismiss()
                 pickWallpaperLauncher.launch("image/*")
             }.first)
@@ -1057,7 +1175,7 @@ class MainActivity : AppCompatActivity() {
         sectionHeader("ABOUT")
         lateinit var updateStatusTv: TextView
         val aboutCard = hyperCard().apply {
-            addView(valueRow("Browser", "Zero Browser v1.2.1").first)
+            addView(valueRow("Browser", "Zero Browser v1.2.3").first)
             addView(valueRow("Developer", "GUM SEI").first)
             addView(valueRow("GitHub", "github.com/Abinpj1") {
                 dialog.dismiss()
@@ -1210,12 +1328,12 @@ class MainActivity : AppCompatActivity() {
             try {
                 val jsonText = URL("https://api.github.com/repos/Abinpj1/Zero-browser-/releases/latest").readText()
                 val obj = JSONObject(jsonText)
-                val tag = obj.optString("tag_name", "v1.2.1")
+                val tag = obj.optString("tag_name", "v1.2.3")
                 val htmlUrl = obj.optString("html_url", "https://github.com/Abinpj1/Zero-browser-/releases")
-                if (tag != "v1.2.1" && tag != "1.2.1") {
+                if (tag != "v1.2.3" && tag != "1.2.3") {
                     onResult("New: $tag (Opening...)", htmlUrl)
                 } else {
-                    onResult("Up to date (v1.2.1)", null)
+                    onResult("Up to date (v1.2.3)", null)
                 }
             } catch (_: Exception) {
                 onResult("No releases published yet", null)
