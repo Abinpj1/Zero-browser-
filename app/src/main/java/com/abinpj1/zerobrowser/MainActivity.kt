@@ -60,6 +60,7 @@ class MainActivity : AppCompatActivity() {
     private val tabs = mutableListOf<TabItem>()
     private var activeIndex = 0
     private var lastTouchTime = 0L
+    private var lastBarToggleTime = 0L
     private var barsVisible = true
 
     private val prefs by lazy { getSharedPreferences("zero_prefs", MODE_PRIVATE) }
@@ -280,10 +281,6 @@ class MainActivity : AppCompatActivity() {
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM)
         )
         setContentView(root)
-
-        root.post {
-            webContainer.setPadding(0, topBar.height, 0, bottomBar.height)
-        }
     }
 
     private fun View.attachBounceClick(action: () -> Unit) {
@@ -296,8 +293,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun setBarsVisible(show: Boolean) {
+    private fun setBarsVisible(show: Boolean, force: Boolean = false) {
         if (barsVisible == show) return
+        val now = System.currentTimeMillis()
+        // Cooldown prevents scroll momentum from bouncing the bars open/shut rapidly
+        if (!force && now - lastBarToggleTime < 260L) return
+        lastBarToggleTime = now
         barsVisible = show
 
         val topTarget = if (show) 0f else -topBar.height.toFloat()
@@ -306,23 +307,31 @@ class MainActivity : AppCompatActivity() {
 
         topBar.animate()
             .translationY(topTarget)
-            .alpha(if (show) 1f else 0.9f)
             .setDuration(200)
             .setInterpolator(interp)
             .start()
 
         bottomBar.animate()
             .translationY(bottomTarget)
-            .alpha(if (show) 1f else 0.9f)
             .setDuration(200)
             .setInterpolator(interp)
             .start()
+    }
 
-        if (show) {
-            webContainer.setPadding(0, topBar.height, 0, bottomBar.height)
-        } else {
-            webContainer.setPadding(0, 0, 0, 0)
-        }
+    private fun injectSafeAreaPadding(view: WebView?) {
+        val density = resources.displayMetrics.density
+        val topDp = ((topBar.height / density).toInt()).coerceAtLeast(56)
+        val botDp = ((bottomBar.height / density).toInt()).coerceAtLeast(52)
+        val js = """
+            (function() {
+                if (document.getElementById('__zero_safe_pad')) return;
+                const st = document.createElement('style');
+                st.id = '__zero_safe_pad';
+                st.textContent = 'html { scroll-padding-top: ${topDp}px; } body { padding-top: ${topDp}px !important; padding-bottom: ${botDp}px !important; }';
+                (document.head || document.documentElement).appendChild(st);
+            })();
+        """.trimIndent()
+        view?.evaluateJavascript(js, null)
     }
 
     inner class ZeroHomeBridge {
@@ -377,7 +386,6 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     private fun createNewTab(url: String, isPrivate: Boolean) {
         val wv = WebView(this).apply {
-            setLayerType(View.LAYER_TYPE_HARDWARE, null)
             addJavascriptInterface(ZeroHomeBridge(), "ZeroHome")
 
             setOnTouchListener { _, event ->
@@ -386,11 +394,11 @@ class MainActivity : AppCompatActivity() {
             }
             setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
                 val dy = scrollY - oldScrollY
-                if (scrollY <= 10) {
-                    setBarsVisible(true)
-                } else if (dy > 26 && !urlBar.hasFocus()) {
+                if (scrollY <= 16) {
+                    setBarsVisible(true, force = true)
+                } else if (dy > 32 && !urlBar.hasFocus()) {
                     setBarsVisible(false)
-                } else if (dy < -26) {
+                } else if (dy < -32) {
                     setBarsVisible(true)
                 }
             }
@@ -460,7 +468,7 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     if (currentTab()?.webView == view) {
-                        setBarsVisible(true)
+                        setBarsVisible(true, force = true)
                         if (!urlBar.hasFocus()) {
                             val display = if (actualUrl == HOME_INTERNAL_URL) "" else actualUrl
                             urlBar.setText(if (isPrivate && display.isNotEmpty()) "🕶 $display" else display)
@@ -470,9 +478,12 @@ class MainActivity : AppCompatActivity() {
 
                 override fun onPageFinished(view: WebView?, pageUrl: String?) {
                     val tab = tabs.find { it.webView == view }
-                    if (adBlockOn && tab?.url != HOME_INTERNAL_URL) {
-                        view?.evaluateJavascript(adBlock.earlyShieldJs, null)
-                        view?.evaluateJavascript(adBlock.dynamicCosmeticAndYtJs, null)
+                    if (tab?.url != HOME_INTERNAL_URL) {
+                        injectSafeAreaPadding(view)
+                        if (adBlockOn) {
+                            view?.evaluateJavascript(adBlock.earlyShieldJs, null)
+                            view?.evaluateJavascript(adBlock.dynamicCosmeticAndYtJs, null)
+                        }
                     }
                 }
 
@@ -498,12 +509,10 @@ class MainActivity : AppCompatActivity() {
 
                     if (popupBlockOn) {
                         val newHost = targetUri.host ?: ""
-                        // Hard-block navigation straight to known ad/popup domains even on tap
                         if (adBlockOn && adBlock.isBlocked(newHost)) {
                             adBlock.recordPopupBlocked()
                             return true
                         }
-                        // Block automatic cross-domain redirect hijacks without user gesture
                         if (!request.hasGesture() && System.currentTimeMillis() - lastTouchTime > 1200) {
                             val currentHost = Uri.parse(view?.url ?: "").host ?: ""
                             if (currentHost.isNotEmpty() && newHost != currentHost) {
@@ -570,18 +579,16 @@ class MainActivity : AppCompatActivity() {
             return
         }
         activeIndex = index
-        setBarsVisible(true)
+        setBarsVisible(true, force = true)
         webContainer.removeAllViews()
         target.webView.alpha = 0f
-        target.webView.translationY = 14f
         webContainer.addView(
             target.webView,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
         )
         target.webView.animate()
             .alpha(1f)
-            .translationY(0f)
-            .setDuration(180)
+            .setDuration(150)
             .setInterpolator(DecelerateInterpolator())
             .start()
 
@@ -686,7 +693,7 @@ class MainActivity : AppCompatActivity() {
         <style>
             * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
             body {
-                margin: 0; padding: 26px 20px 60px;
+                margin: 0; padding: 84px 20px 84px;
                 min-height: 100vh;
                 font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
                 color: #ffffff;
@@ -1050,7 +1057,7 @@ class MainActivity : AppCompatActivity() {
         sectionHeader("ABOUT")
         lateinit var updateStatusTv: TextView
         val aboutCard = hyperCard().apply {
-            addView(valueRow("Browser", "Zero Browser v1.2.0").first)
+            addView(valueRow("Browser", "Zero Browser v1.2.1").first)
             addView(valueRow("Developer", "GUM SEI").first)
             addView(valueRow("GitHub", "github.com/Abinpj1") {
                 dialog.dismiss()
@@ -1203,12 +1210,12 @@ class MainActivity : AppCompatActivity() {
             try {
                 val jsonText = URL("https://api.github.com/repos/Abinpj1/Zero-browser-/releases/latest").readText()
                 val obj = JSONObject(jsonText)
-                val tag = obj.optString("tag_name", "v1.2.0")
+                val tag = obj.optString("tag_name", "v1.2.1")
                 val htmlUrl = obj.optString("html_url", "https://github.com/Abinpj1/Zero-browser-/releases")
-                if (tag != "v1.2.0" && tag != "1.2.0") {
+                if (tag != "v1.2.1" && tag != "1.2.1") {
                     onResult("New: $tag (Opening...)", htmlUrl)
                 } else {
-                    onResult("Up to date (v1.2.0)", null)
+                    onResult("Up to date (v1.2.1)", null)
                 }
             } catch (_: Exception) {
                 onResult("No releases published yet", null)
