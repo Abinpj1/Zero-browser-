@@ -91,7 +91,6 @@ class MainActivity : AppCompatActivity() {
 
     private var isPrivateUnlocked = false
 
-    // Gallery wallpaper picker for custom homepage background
     private val pickWallpaperLauncher = registerForActivityResult(
         ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
@@ -141,7 +140,6 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Color.parseColor("#F2F4F7"))
         }
 
-        // Top Floating Pill Address Bar
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#F2F4F7"))
@@ -231,7 +229,6 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        // Bottom Bar
         bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -328,7 +325,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // JavaScript bridge for custom Bookmark Home Page
     inner class ZeroHomeBridge {
         @JavascriptInterface
         fun openUrl(url: String) {
@@ -423,6 +419,9 @@ class MainActivity : AppCompatActivity() {
                         progressBar.visibility = if (newProgress < 100) View.VISIBLE else View.GONE
                         progressBar.progress = newProgress
                     }
+                    if (adBlockOn && newProgress in 20..60) {
+                        view?.evaluateJavascript(adBlock.earlyShieldJs, null)
+                    }
                 }
 
                 override fun onReceivedTitle(view: WebView?, title: String?) {
@@ -456,6 +455,10 @@ class MainActivity : AppCompatActivity() {
                     }
                     tab?.url = actualUrl
 
+                    if (adBlockOn && actualUrl != HOME_INTERNAL_URL) {
+                        view?.evaluateJavascript(adBlock.earlyShieldJs, null)
+                    }
+
                     if (currentTab()?.webView == view) {
                         setBarsVisible(true)
                         if (!urlBar.hasFocus()) {
@@ -468,7 +471,8 @@ class MainActivity : AppCompatActivity() {
                 override fun onPageFinished(view: WebView?, pageUrl: String?) {
                     val tab = tabs.find { it.webView == view }
                     if (adBlockOn && tab?.url != HOME_INTERNAL_URL) {
-                        view?.evaluateJavascript(adBlock.cosmeticCss, null)
+                        view?.evaluateJavascript(adBlock.earlyShieldJs, null)
+                        view?.evaluateJavascript(adBlock.dynamicCosmeticAndYtJs, null)
                     }
                 }
 
@@ -492,12 +496,20 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
 
-                    if (popupBlockOn && !request.hasGesture() && System.currentTimeMillis() - lastTouchTime > 1200) {
-                        val currentHost = Uri.parse(view?.url ?: "").host ?: ""
+                    if (popupBlockOn) {
                         val newHost = targetUri.host ?: ""
-                        if (currentHost.isNotEmpty() && newHost != currentHost && adBlock.isBlocked(newHost)) {
+                        // Hard-block navigation straight to known ad/popup domains even on tap
+                        if (adBlockOn && adBlock.isBlocked(newHost)) {
                             adBlock.recordPopupBlocked()
                             return true
+                        }
+                        // Block automatic cross-domain redirect hijacks without user gesture
+                        if (!request.hasGesture() && System.currentTimeMillis() - lastTouchTime > 1200) {
+                            val currentHost = Uri.parse(view?.url ?: "").host ?: ""
+                            if (currentHost.isNotEmpty() && newHost != currentHost) {
+                                adBlock.recordPopupBlocked()
+                                return true
+                            }
                         }
                     }
                     return false
@@ -508,8 +520,9 @@ class MainActivity : AppCompatActivity() {
                     request: WebResourceRequest?
                 ): WebResourceResponse? {
                     if (adBlockOn) {
-                        val host = request?.url?.host ?: return null
-                        if (adBlock.isBlocked(host)) {
+                        val fullUrl = request?.url?.toString() ?: return null
+                        val host = request.url?.host ?: return null
+                        if (adBlock.isUrlBlocked(fullUrl, host)) {
                             return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                         }
                     }
@@ -610,7 +623,6 @@ class MainActivity : AppCompatActivity() {
         loadUrlInTab(tab, normalizeUrl(raw))
     }
 
-    // Bookmarks Storage (Empty by default so user adds their own sources)
     private fun getBookmarks(): List<BookmarkItem> {
         val raw = prefs.getString("bookmarks_json", "[]") ?: "[]"
         return try {
@@ -785,7 +797,7 @@ class MainActivity : AppCompatActivity() {
 
             <div class="brand">
                 <h1>ZERO</h1>
-                <p>Immersive • Lightweight • Fast</p>
+                <p>Immersive • Ad-Free • Fast</p>
             </div>
 
             <form class="search-box" onsubmit="event.preventDefault(); ZeroHome.openUrl(document.getElementById('q').value);">
@@ -826,7 +838,6 @@ class MainActivity : AppCompatActivity() {
         """.trimIndent()
     }
 
-    // HyperOS / MIUI-Style Privacy & Settings Dialog
     private fun openHyperSettingsDialog() {
         val dialog = Dialog(this, android.R.style.Theme_DeviceDefault_Light_NoActionBar_Fullscreen)
         val scroll = ScrollView(this).apply {
@@ -957,13 +968,13 @@ class MainActivity : AppCompatActivity() {
         page.addView(homeCard)
 
         // BLOCKING CARD
-        sectionHeader("BLOCKING")
+        sectionHeader("MAX ADBLOCK & SHIELDS")
         val blockingCard = hyperCard().apply {
-            addView(toggleRow("Adblock", adBlockOn) {
+            addView(toggleRow("Max Adblock + YT Skip", adBlockOn) {
                 adBlockOn = it
                 currentTab()?.webView?.reload()
             })
-            addView(toggleRow("Popup & redirect blocker", popupBlockOn) { popupBlockOn = it })
+            addView(toggleRow("Aggressive popup/tab guard", popupBlockOn) { popupBlockOn = it })
             addView(toggleRow("Block 3rd-party cookies", block3pCookies) { enabled ->
                 block3pCookies = enabled
                 tabs.forEach { CookieManager.getInstance().setAcceptThirdPartyCookies(it.webView, !enabled) }
@@ -983,14 +994,14 @@ class MainActivity : AppCompatActivity() {
         lateinit var ruleValTv: TextView
         lateinit var updatedValTv: TextView
         val filtersCard = hyperCard().apply {
-            addView(valueRow("Threats blocked", adBlock.threatsBlocked.get().toString()).first)
-            addView(valueRow("Popups & redirects", adBlock.popupsBlocked.get().toString()).first)
+            addView(valueRow("Threats & ads blocked", adBlock.threatsBlocked.get().toString()).first)
+            addView(valueRow("Popups & redirects stopped", adBlock.popupsBlocked.get().toString()).first)
             val (rRow, rTv) = valueRow("Filter rules", adBlock.ruleCount().toString())
             ruleValTv = rTv
             addView(rRow)
 
-            val (uRow, uTv) = valueRow("Update now", adBlock.lastUpdatedText()) {
-                updatedValTv.text = "Updating..."
+            val (uRow, uTv) = valueRow("Sync OISD filter list", adBlock.lastUpdatedText()) {
+                updatedValTv.text = "Syncing..."
                 adBlock.updateFiltersFromOisd { ok, count ->
                     runOnUiThread {
                         ruleValTv.text = count.toString()
@@ -1039,7 +1050,7 @@ class MainActivity : AppCompatActivity() {
         sectionHeader("ABOUT")
         lateinit var updateStatusTv: TextView
         val aboutCard = hyperCard().apply {
-            addView(valueRow("Browser", "Zero Browser v1.1.0").first)
+            addView(valueRow("Browser", "Zero Browser v1.2.0").first)
             addView(valueRow("Developer", "GUM SEI").first)
             addView(valueRow("GitHub", "github.com/Abinpj1") {
                 dialog.dismiss()
@@ -1192,12 +1203,12 @@ class MainActivity : AppCompatActivity() {
             try {
                 val jsonText = URL("https://api.github.com/repos/Abinpj1/Zero-browser-/releases/latest").readText()
                 val obj = JSONObject(jsonText)
-                val tag = obj.optString("tag_name", "v1.1.0")
+                val tag = obj.optString("tag_name", "v1.2.0")
                 val htmlUrl = obj.optString("html_url", "https://github.com/Abinpj1/Zero-browser-/releases")
-                if (tag != "v1.1.0" && tag != "1.1.0") {
+                if (tag != "v1.2.0" && tag != "1.2.0") {
                     onResult("New: $tag (Opening...)", htmlUrl)
                 } else {
-                    onResult("Up to date (v1.1.0)", null)
+                    onResult("Up to date (v1.2.0)", null)
                 }
             } catch (_: Exception) {
                 onResult("No releases published yet", null)
