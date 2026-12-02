@@ -37,6 +37,7 @@ class BuiltInVideoPlayerDialog(
     private val title: String,
     private val streamUrl: String,
     private val referer: String = "",
+    private val origin: String = "",
     private val cookie: String = "",
     private val userAgent: String = "",
     private val isLocalFile: Boolean = false,
@@ -108,7 +109,6 @@ class BuiltInVideoPlayerDialog(
             surfaceView.layoutParams = lp
         }
 
-        // --- Floating 2.0x Speed / Gesture Pill (Top Center) ---
         val gesturePill = TextView(activity).apply {
             text = "2.0× Speed ⏩"
             textSize = 14f
@@ -119,7 +119,6 @@ class BuiltInVideoPlayerDialog(
             visibility = View.GONE
         }
 
-        // --- Top Glass Header ---
         val topHud = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -167,7 +166,6 @@ class BuiltInVideoPlayerDialog(
         topHud.addView(titleTv)
         topHud.addView(speedPill)
 
-        // --- Center Transport Cluster (-10s | Play/Pause | +10s) ---
         val centerCluster = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -205,7 +203,6 @@ class BuiltInVideoPlayerDialog(
         centerCluster.addView(playPauseBtn)
         centerCluster.addView(fwdBtn)
 
-        // --- Right Edge Floating Screen Lock Button ---
         val lockBtn = TextView(activity).apply {
             text = "🔓"
             textSize = 18f
@@ -216,7 +213,6 @@ class BuiltInVideoPlayerDialog(
             }
         }
 
-        // --- Bottom Glass Controls Bar (1DM / HyperOS style) ---
         val bottomHud = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable(
@@ -347,12 +343,11 @@ class BuiltInVideoPlayerDialog(
             player?.playbackParameters = PlaybackParameters(baseSpeed)
         }
 
-        // --- Gestures: Tap, Double-Tap ±10s, Long-Press 2.0x, Vertical Volume/Brightness ---
         var downX = 0f
         var downY = 0f
         var startVolume = 0
         var startBrightness = 0.5f
-        var verticalGestureMode = 0 // 0=none, 1=brightness, 2=volume
+        var verticalGestureMode = 0
 
         val gestureDetector = GestureDetector(activity, object : GestureDetector.SimpleOnGestureListener() {
             override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
@@ -443,7 +438,7 @@ class BuiltInVideoPlayerDialog(
             true
         }
 
-        // --- Build ExoPlayer with Custom Headers ---
+        // --- Build ExoPlayer with Referer, Origin, Cookie & User-Agent ---
         val okClient = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
@@ -452,6 +447,7 @@ class BuiltInVideoPlayerDialog(
 
         val headers = mutableMapOf<String, String>()
         if (referer.isNotBlank()) headers["Referer"] = referer
+        if (origin.isNotBlank()) headers["Origin"] = origin
         if (cookie.isNotBlank()) headers["Cookie"] = cookie
 
         val httpFactory = OkHttpDataSource.Factory(okClient)
@@ -518,7 +514,6 @@ class BuiltInVideoPlayerDialog(
         }
         mainHandler.post(progressLoop)
 
-        // Assemble Overlays
         root.addView(
             topHud,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP)
