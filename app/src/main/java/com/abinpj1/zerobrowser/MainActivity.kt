@@ -78,14 +78,12 @@ class MainActivity : AppCompatActivity() {
     private var lastBarToggleTime = 0L
     private var barsVisible = true
 
-    // Pull-to-refresh tracking
     private var pullStartY = 0f
     private var isPullingRefresh = false
     private var pullReadyToTrigger = false
 
     private val prefs by lazy { getSharedPreferences("zero_prefs", MODE_PRIVATE) }
 
-    // Settings state
     private var adBlockOn
         get() = prefs.getBoolean("adblock", true)
         set(v) = prefs.edit().putBoolean("adblock", v).apply()
@@ -118,44 +116,55 @@ class MainActivity : AppCompatActivity() {
         })();
     """.trimIndent()
 
-    // Passive JS hook for fetch / XHR / <video> elements inside pages & player iframes
+    // Passive JS hook for fetch / XHR / <video> elements + YouTube player response extraction
     private val mediaSnifferHookJs = """
         (function() {
-            if (window.__zeroMediaHooked) return;
-            window.__zeroMediaHooked = true;
-            const checkAndReport = (u) => {
-                try {
-                    if (!u || typeof u !== 'string') return;
-                    const abs = new URL(u, location.href).href;
-                    if (!abs.startsWith('http')) return;
-                    const l = abs.toLowerCase();
-                    if (l.includes('.m3u8') || l.includes('.mp4') || l.includes('.mpd') ||
-                        l.includes('/manifest') || l.includes('/master') || l.includes('/playlist') ||
-                        l.includes('videoplayback')) {
-                        if (window.ZeroHome && window.ZeroHome.reportMedia) {
-                            window.ZeroHome.reportMedia(abs, location.href);
+            if (!window.__zeroMediaHooked) {
+                window.__zeroMediaHooked = true;
+                const checkAndReport = (u) => {
+                    try {
+                        if (!u || typeof u !== 'string') return;
+                        const abs = new URL(u, location.href).href;
+                        if (!abs.startsWith('http')) return;
+                        const l = abs.toLowerCase();
+                        if (l.includes('googlevideo.com') || l.includes('youtube.com')) return;
+                        if (l.includes('.m3u8') || l.includes('.mp4') || l.includes('.mpd') ||
+                            l.includes('/manifest') || l.includes('/master') || l.includes('/playlist')) {
+                            if (window.ZeroHome && window.ZeroHome.reportMedia) {
+                                window.ZeroHome.reportMedia(abs, location.href);
+                            }
                         }
+                    } catch (e) {}
+                };
+                const origFetch = window.fetch;
+                if (origFetch) {
+                    window.fetch = function(input, init) {
+                        checkAndReport(typeof input === 'string' ? input : (input && input.url));
+                        return origFetch.apply(this, arguments);
+                    };
+                }
+                const origOpen = XMLHttpRequest.prototype.open;
+                XMLHttpRequest.prototype.open = function(method, url) {
+                    checkAndReport(url);
+                    return origOpen.apply(this, arguments);
+                };
+                setInterval(() => {
+                    document.querySelectorAll('video, source').forEach(el => {
+                        if (el.currentSrc) checkAndReport(el.currentSrc);
+                        if (el.src) checkAndReport(el.src);
+                    });
+                }, 2000);
+            }
+            if (location.hostname.includes('youtube.com')) {
+                try {
+                    const pr = window.ytInitialPlayerResponse;
+                    const vid = pr && pr.videoDetails && pr.videoDetails.videoId;
+                    if (vid && window.__zeroLastYtId !== vid && window.ZeroHome && window.ZeroHome.reportYouTubeJson) {
+                        window.__zeroLastYtId = vid;
+                        window.ZeroHome.reportYouTubeJson(JSON.stringify(pr), location.href);
                     }
                 } catch (e) {}
-            };
-            const origFetch = window.fetch;
-            if (origFetch) {
-                window.fetch = function(input, init) {
-                    checkAndReport(typeof input === 'string' ? input : (input && input.url));
-                    return origFetch.apply(this, arguments);
-                };
             }
-            const origOpen = XMLHttpRequest.prototype.open;
-            XMLHttpRequest.prototype.open = function(method, url) {
-                checkAndReport(url);
-                return origOpen.apply(this, arguments);
-            };
-            setInterval(() => {
-                document.querySelectorAll('video, source').forEach(el => {
-                    if (el.currentSrc) checkAndReport(el.currentSrc);
-                    if (el.src) checkAndReport(el.src);
-                });
-            }, 2000);
         })();
     """.trimIndent()
 
@@ -396,7 +405,6 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE
         }
 
-        // Floating Sniffed Video Pill (Bottom-Right above Bottom Bar)
         mediaSniffPill = TextView(this).apply {
             text = "⬇ Media (1)"
             textSize = 13f
@@ -522,7 +530,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 0, 0, 20)
         }
         val heading = TextView(this).apply {
-            text = "Detected Streams (${items.size})"
+            text = "Verified Videos (${items.size})"
             textSize = 18f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#111111"))
@@ -599,6 +607,7 @@ class MainActivity : AppCompatActivity() {
                         title = media.title,
                         streamUrl = media.url,
                         referer = media.referer,
+                        origin = media.origin,
                         cookie = media.cookie,
                         userAgent = media.userAgent,
                         isLocalFile = false,
@@ -724,14 +733,31 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun reportMedia(mediaUrl: String, frameUrl: String) {
             val tabSnapshot = tabs.find { it.id == ownerTabId }
-            val added = videoSniffer.reportFromJs(
+            videoSniffer.reportFromJs(
                 tabId = ownerTabId,
                 pageTitle = tabSnapshot?.title ?: "Stream",
                 frameUrl = frameUrl,
                 rawMediaUrl = mediaUrl,
                 defaultUserAgent = defaultUa
-            )
-            if (added) {
+            ) {
+                runOnUiThread {
+                    if (currentTab()?.id == ownerTabId) {
+                        updateMediaPillForCurrentTab()
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun reportYouTubeJson(jsonRaw: String, pageUrl: String) {
+            val tabSnapshot = tabs.find { it.id == ownerTabId }
+            videoSniffer.reportYouTubePlayerJson(
+                tabId = ownerTabId,
+                pageTitle = tabSnapshot?.title ?: "YouTube Video",
+                pageUrl = pageUrl,
+                playerJsonRaw = jsonRaw,
+                defaultUserAgent = defaultUa
+            ) {
                 runOnUiThread {
                     if (currentTab()?.id == ownerTabId) {
                         updateMediaPillForCurrentTab()
@@ -888,7 +914,7 @@ class MainActivity : AppCompatActivity() {
                         progressBar.visibility = if (newProgress < 100) View.VISIBLE else View.GONE
                         progressBar.progress = newProgress
                     }
-                    if (newProgress in 20..90 && !isHomeUrl(currentTab()?.url)) {
+                    if (newProgress in 20..100 && !isHomeUrl(currentTab()?.url)) {
                         view?.evaluateJavascript(mediaSnifferHookJs, null)
                         if (adBlockOn) {
                             view?.evaluateJavascript(adBlock.earlyShieldJs, null)
@@ -1020,14 +1046,13 @@ class MainActivity : AppCompatActivity() {
                         }
 
                         val tabSnapshot = tabs.find { it.id == tabId }
-                        val foundMedia = videoSniffer.inspectRequest(
+                        videoSniffer.inspectRequest(
                             tabId = tabId,
                             pageTitle = tabSnapshot?.title ?: "Stream",
                             pageUrl = tabSnapshot?.url ?: "",
                             defaultUserAgent = defaultUa,
                             request = request
-                        )
-                        if (foundMedia) {
+                        ) {
                             runOnUiThread {
                                 if (currentTab()?.id == tabId) {
                                     updateMediaPillForCurrentTab()
@@ -1145,7 +1170,6 @@ class MainActivity : AppCompatActivity() {
         loadUrlInTab(tab, normalizeUrl(raw))
     }
 
-    // --- Bookmarks Storage ---
     private fun getBookmarks(): List<BookmarkItem> {
         val raw = prefs.getString("bookmarks_json", "[]") ?: "[]"
         return try {
@@ -1170,7 +1194,6 @@ class MainActivity : AppCompatActivity() {
         prefs.edit().putString("bookmarks_json", arr.toString()).apply()
     }
 
-    // --- Browsing History Storage ---
     private fun getHistory(): List<HistoryItem> {
         val raw = prefs.getString("history_json", "[]") ?: "[]"
         return try {
