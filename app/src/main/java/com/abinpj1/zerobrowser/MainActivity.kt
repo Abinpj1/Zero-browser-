@@ -118,6 +118,47 @@ class MainActivity : AppCompatActivity() {
         })();
     """.trimIndent()
 
+    // Passive JS hook for fetch / XHR / <video> elements inside pages & player iframes
+    private val mediaSnifferHookJs = """
+        (function() {
+            if (window.__zeroMediaHooked) return;
+            window.__zeroMediaHooked = true;
+            const checkAndReport = (u) => {
+                try {
+                    if (!u || typeof u !== 'string') return;
+                    const abs = new URL(u, location.href).href;
+                    if (!abs.startsWith('http')) return;
+                    const l = abs.toLowerCase();
+                    if (l.includes('.m3u8') || l.includes('.mp4') || l.includes('.mpd') ||
+                        l.includes('/manifest') || l.includes('/master') || l.includes('/playlist') ||
+                        l.includes('videoplayback')) {
+                        if (window.ZeroHome && window.ZeroHome.reportMedia) {
+                            window.ZeroHome.reportMedia(abs, location.href);
+                        }
+                    }
+                } catch (e) {}
+            };
+            const origFetch = window.fetch;
+            if (origFetch) {
+                window.fetch = function(input, init) {
+                    checkAndReport(typeof input === 'string' ? input : (input && input.url));
+                    return origFetch.apply(this, arguments);
+                };
+            }
+            const origOpen = XMLHttpRequest.prototype.open;
+            XMLHttpRequest.prototype.open = function(method, url) {
+                checkAndReport(url);
+                return origOpen.apply(this, arguments);
+            };
+            setInterval(() => {
+                document.querySelectorAll('video, source').forEach(el => {
+                    if (el.currentSrc) checkAndReport(el.currentSrc);
+                    if (el.src) checkAndReport(el.src);
+                });
+            }, 2000);
+        })();
+    """.trimIndent()
+
     private fun isHomeUrl(u: String?): Boolean {
         if (u.isNullOrBlank()) return false
         val clean = u.trimEnd('/')
@@ -502,6 +543,16 @@ class MainActivity : AppCompatActivity() {
         headerRow.addView(downloadsShortcut)
         container.addView(headerRow)
 
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (resources.displayMetrics.heightPixels * 0.55f).toInt()
+            )
+        }
+        val listCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
         items.forEach { media ->
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -578,8 +629,11 @@ class MainActivity : AppCompatActivity() {
             card.addView(titleTv)
             card.addView(urlPreview)
             card.addView(btnRow)
-            container.addView(card)
+            listCol.addView(card)
         }
+
+        scroll.addView(listCol)
+        container.addView(scroll)
 
         dialog.setContentView(container)
         dialog.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -658,10 +712,32 @@ class MainActivity : AppCompatActivity() {
         view?.evaluateJavascript(js, null)
     }
 
-    inner class ZeroHomeBridge {
+    inner class ZeroHomeBridge(
+        private val ownerTabId: Long,
+        private val defaultUa: String
+    ) {
         @JavascriptInterface
         fun openUrl(url: String) {
             runOnUiThread { loadInput(url) }
+        }
+
+        @JavascriptInterface
+        fun reportMedia(mediaUrl: String, frameUrl: String) {
+            val tabSnapshot = tabs.find { it.id == ownerTabId }
+            val added = videoSniffer.reportFromJs(
+                tabId = ownerTabId,
+                pageTitle = tabSnapshot?.title ?: "Stream",
+                frameUrl = frameUrl,
+                rawMediaUrl = mediaUrl,
+                defaultUserAgent = defaultUa
+            )
+            if (added) {
+                runOnUiThread {
+                    if (currentTab()?.id == ownerTabId) {
+                        updateMediaPillForCurrentTab()
+                    }
+                }
+            }
         }
 
         @JavascriptInterface
@@ -709,7 +785,8 @@ class MainActivity : AppCompatActivity() {
     ) {
         val tabId = System.nanoTime()
         val wv = WebView(this).apply {
-            addJavascriptInterface(ZeroHomeBridge(), "ZeroHome")
+            val defaultUa = settings.userAgentString
+            addJavascriptInterface(ZeroHomeBridge(tabId, defaultUa), "ZeroHome")
 
             setDownloadListener { dlUrl, userAgent, contentDisposition, mimeType, _ ->
                 val cookie = try {
@@ -802,7 +879,6 @@ class MainActivity : AppCompatActivity() {
                 if (isPrivate) cacheMode = WebSettings.LOAD_NO_CACHE
             }
 
-            val defaultUa = settings.userAgentString
             CookieManager.getInstance().setAcceptCookie(true)
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, !block3pCookies)
 
@@ -812,9 +888,12 @@ class MainActivity : AppCompatActivity() {
                         progressBar.visibility = if (newProgress < 100) View.VISIBLE else View.GONE
                         progressBar.progress = newProgress
                     }
-                    if (adBlockOn && newProgress in 20..60 && !isHomeUrl(currentTab()?.url)) {
-                        view?.evaluateJavascript(adBlock.earlyShieldJs, null)
-                        view?.evaluateJavascript(extraCosmeticJs, null)
+                    if (newProgress in 20..90 && !isHomeUrl(currentTab()?.url)) {
+                        view?.evaluateJavascript(mediaSnifferHookJs, null)
+                        if (adBlockOn) {
+                            view?.evaluateJavascript(adBlock.earlyShieldJs, null)
+                            view?.evaluateJavascript(extraCosmeticJs, null)
+                        }
                     }
                 }
 
@@ -857,9 +936,12 @@ class MainActivity : AppCompatActivity() {
                     tab?.url = actualUrl
                     persistOpenTabs()
 
-                    if (adBlockOn && !isHomeUrl(actualUrl)) {
-                        view?.evaluateJavascript(adBlock.earlyShieldJs, null)
-                        view?.evaluateJavascript(extraCosmeticJs, null)
+                    if (!isHomeUrl(actualUrl)) {
+                        view?.evaluateJavascript(mediaSnifferHookJs, null)
+                        if (adBlockOn) {
+                            view?.evaluateJavascript(adBlock.earlyShieldJs, null)
+                            view?.evaluateJavascript(extraCosmeticJs, null)
+                        }
                     }
 
                     if (currentTab()?.webView == view) {
@@ -876,6 +958,7 @@ class MainActivity : AppCompatActivity() {
                     val tab = tabs.find { it.webView == view }
                     if (!isHomeUrl(tab?.url) && !isHomeUrl(pageUrl)) {
                         injectSafeAreaPadding(view)
+                        view?.evaluateJavascript(mediaSnifferHookJs, null)
                         if (adBlockOn) {
                             view?.evaluateJavascript(adBlock.earlyShieldJs, null)
                             view?.evaluateJavascript(adBlock.dynamicCosmeticAndYtJs, null)
@@ -1574,7 +1657,7 @@ class MainActivity : AppCompatActivity() {
         sectionHeader("ABOUT")
         lateinit var updateStatusTv: TextView
         val aboutCard = hyperCard().apply {
-            addView(valueRow("Browser", "Zero Browser v1.2.5").first)
+            addView(valueRow("Browser", "Zero Browser v1.2.6").first)
             addView(valueRow("Developer", "GUM SEI").first)
             addView(valueRow("GitHub", "github.com/Abinpj1") {
                 dialog.dismiss()
@@ -1874,12 +1957,12 @@ class MainActivity : AppCompatActivity() {
             try {
                 val jsonText = URL("https://api.github.com/repos/Abinpj1/Zero-browser-/releases/latest").readText()
                 val obj = JSONObject(jsonText)
-                val tag = obj.optString("tag_name", "v1.2.5")
+                val tag = obj.optString("tag_name", "v1.2.6")
                 val htmlUrl = obj.optString("html_url", "https://github.com/Abinpj1/Zero-browser-/releases")
-                if (tag != "v1.2.5" && tag != "1.2.5") {
+                if (tag != "v1.2.6" && tag != "1.2.6") {
                     onResult("New: $tag (Opening...)", htmlUrl)
                 } else {
-                    onResult("Up to date (v1.2.5)", null)
+                    onResult("Up to date (v1.2.6)", null)
                 }
             } catch (_: Exception) {
                 onResult("No releases published yet", null)
