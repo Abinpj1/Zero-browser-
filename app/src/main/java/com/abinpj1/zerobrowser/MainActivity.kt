@@ -116,55 +116,43 @@ class MainActivity : AppCompatActivity() {
         })();
     """.trimIndent()
 
-    // Passive JS hook for fetch / XHR / <video> elements + YouTube player response extraction
     private val mediaSnifferHookJs = """
         (function() {
-            if (!window.__zeroMediaHooked) {
-                window.__zeroMediaHooked = true;
-                const checkAndReport = (u) => {
-                    try {
-                        if (!u || typeof u !== 'string') return;
-                        const abs = new URL(u, location.href).href;
-                        if (!abs.startsWith('http')) return;
-                        const l = abs.toLowerCase();
-                        if (l.includes('googlevideo.com') || l.includes('youtube.com')) return;
-                        if (l.includes('.m3u8') || l.includes('.mp4') || l.includes('.mpd') ||
-                            l.includes('/manifest') || l.includes('/master') || l.includes('/playlist')) {
-                            if (window.ZeroHome && window.ZeroHome.reportMedia) {
-                                window.ZeroHome.reportMedia(abs, location.href);
-                            }
-                        }
-                    } catch (e) {}
-                };
-                const origFetch = window.fetch;
-                if (origFetch) {
-                    window.fetch = function(input, init) {
-                        checkAndReport(typeof input === 'string' ? input : (input && input.url));
-                        return origFetch.apply(this, arguments);
-                    };
-                }
-                const origOpen = XMLHttpRequest.prototype.open;
-                XMLHttpRequest.prototype.open = function(method, url) {
-                    checkAndReport(url);
-                    return origOpen.apply(this, arguments);
-                };
-                setInterval(() => {
-                    document.querySelectorAll('video, source').forEach(el => {
-                        if (el.currentSrc) checkAndReport(el.currentSrc);
-                        if (el.src) checkAndReport(el.src);
-                    });
-                }, 2000);
-            }
-            if (location.hostname.includes('youtube.com')) {
+            if (window.__zeroMediaHooked) return;
+            window.__zeroMediaHooked = true;
+            const checkAndReport = (u) => {
                 try {
-                    const pr = window.ytInitialPlayerResponse;
-                    const vid = pr && pr.videoDetails && pr.videoDetails.videoId;
-                    if (vid && window.__zeroLastYtId !== vid && window.ZeroHome && window.ZeroHome.reportYouTubeJson) {
-                        window.__zeroLastYtId = vid;
-                        window.ZeroHome.reportYouTubeJson(JSON.stringify(pr), location.href);
+                    if (!u || typeof u !== 'string') return;
+                    const abs = new URL(u, location.href).href;
+                    if (!abs.startsWith('http')) return;
+                    const l = abs.toLowerCase();
+                    if (l.includes('googlevideo.com') || l.includes('youtube.com')) return;
+                    if (l.includes('.m3u8') || l.includes('.mp4') || l.includes('.mpd') ||
+                        l.includes('/manifest') || l.includes('/master') || l.includes('/playlist')) {
+                        if (window.ZeroHome && window.ZeroHome.reportMedia) {
+                            window.ZeroHome.reportMedia(abs, location.href);
+                        }
                     }
                 } catch (e) {}
+            };
+            const origFetch = window.fetch;
+            if (origFetch) {
+                window.fetch = function(input, init) {
+                    checkAndReport(typeof input === 'string' ? input : (input && input.url));
+                    return origFetch.apply(this, arguments);
+                };
             }
+            const origOpen = XMLHttpRequest.prototype.open;
+            XMLHttpRequest.prototype.open = function(method, url) {
+                checkAndReport(url);
+                return origOpen.apply(this, arguments);
+            };
+            setInterval(() => {
+                document.querySelectorAll('video, source').forEach(el => {
+                    if (el.currentSrc) checkAndReport(el.currentSrc);
+                    if (el.src) checkAndReport(el.src);
+                });
+            }, 2000);
         })();
     """.trimIndent()
 
@@ -530,7 +518,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 0, 0, 20)
         }
         val heading = TextView(this).apply {
-            text = "Verified Videos (${items.size})"
+            text = "Detected Streams (${items.size})"
             textSize = 18f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#111111"))
@@ -738,24 +726,6 @@ class MainActivity : AppCompatActivity() {
                 pageTitle = tabSnapshot?.title ?: "Stream",
                 frameUrl = frameUrl,
                 rawMediaUrl = mediaUrl,
-                defaultUserAgent = defaultUa
-            ) {
-                runOnUiThread {
-                    if (currentTab()?.id == ownerTabId) {
-                        updateMediaPillForCurrentTab()
-                    }
-                }
-            }
-        }
-
-        @JavascriptInterface
-        fun reportYouTubeJson(jsonRaw: String, pageUrl: String) {
-            val tabSnapshot = tabs.find { it.id == ownerTabId }
-            videoSniffer.reportYouTubePlayerJson(
-                tabId = ownerTabId,
-                pageTitle = tabSnapshot?.title ?: "YouTube Video",
-                pageUrl = pageUrl,
-                playerJsonRaw = jsonRaw,
                 defaultUserAgent = defaultUa
             ) {
                 runOnUiThread {
