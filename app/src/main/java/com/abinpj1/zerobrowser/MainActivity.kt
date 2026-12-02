@@ -59,6 +59,9 @@ class MainActivity : AppCompatActivity() {
     )
 
     private lateinit var adBlock: AdBlockEngine
+    private lateinit var videoSniffer: VideoSnifferManager
+    private lateinit var downloadHelper: DownloadManagerHelper
+
     private lateinit var webContainer: FrameLayout
     private lateinit var topBar: LinearLayout
     private lateinit var bottomBar: LinearLayout
@@ -67,6 +70,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tabCountBtn: TextView
     private lateinit var engineBadge: TextView
     private lateinit var refreshPill: TextView
+    private lateinit var mediaSniffPill: TextView
 
     private val tabs = mutableListOf<TabItem>()
     private var activeIndex = 0
@@ -144,6 +148,8 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         adBlock = AdBlockEngine(this)
+        videoSniffer = VideoSnifferManager()
+        downloadHelper = DownloadManagerHelper(this)
         buildMainUi()
 
         val incomingUrl = intent?.dataString
@@ -349,6 +355,19 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE
         }
 
+        // Floating Sniffed Video Pill (Bottom-Right above Bottom Bar)
+        mediaSniffPill = TextView(this).apply {
+            text = "⬇ Media (1)"
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            background = roundBorderBg(Color.parseColor("#181C24"), Color.parseColor("#24C16B"), 44f, 4)
+            elevation = 16f
+            setPadding(32, 18, 32, 18)
+            visibility = View.GONE
+            attachBounceClick { openDetectedMediaSheet() }
+        }
+
         bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -400,6 +419,17 @@ class MainActivity : AppCompatActivity() {
             )
         )
         root.addView(
+            mediaSniffPill,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.END
+            ).apply {
+                rightMargin = 32
+                bottomMargin = 165
+            }
+        )
+        root.addView(
             topBar,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP)
         )
@@ -408,6 +438,163 @@ class MainActivity : AppCompatActivity() {
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM)
         )
         setContentView(root)
+    }
+
+    private fun updateMediaPillForCurrentTab() {
+        val tab = currentTab() ?: return
+        val mediaList = videoSniffer.getMediaForTab(tab.id)
+        if (mediaList.isEmpty() || isHomeUrl(tab.url)) {
+            mediaSniffPill.visibility = View.GONE
+        } else {
+            mediaSniffPill.text = "⬇ Media (${mediaList.size})"
+            if (mediaSniffPill.visibility != View.VISIBLE) {
+                mediaSniffPill.alpha = 0f
+                mediaSniffPill.scaleX = 0.85f
+                mediaSniffPill.scaleY = 0.85f
+                mediaSniffPill.visibility = View.VISIBLE
+                mediaSniffPill.animate()
+                    .alpha(1f)
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .setDuration(200)
+                    .setInterpolator(OvershootInterpolator(2.0f))
+                    .start()
+            }
+        }
+    }
+
+    private fun openDetectedMediaSheet() {
+        val tab = currentTab() ?: return
+        val items = videoSniffer.getMediaForTab(tab.id)
+        if (items.isEmpty()) return
+
+        val dialog = Dialog(this)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundBg(Color.parseColor("#F2F4F7"), 44f)
+            setPadding(36, 36, 36, 36)
+        }
+
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, 20)
+        }
+        val heading = TextView(this).apply {
+            text = "Detected Streams (${items.size})"
+            textSize = 18f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#111111"))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val downloadsShortcut = TextView(this).apply {
+            text = "Downloads ›"
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#24C16B"))
+            setPadding(16, 8, 8, 8)
+            setOnClickListener {
+                dialog.dismiss()
+                openDownloadsScreen()
+            }
+        }
+        headerRow.addView(heading)
+        headerRow.addView(downloadsShortcut)
+        container.addView(headerRow)
+
+        items.forEach { media ->
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = roundBg(Color.WHITE, 32f)
+                setPadding(28, 22, 28, 22)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = 16 }
+            }
+
+            val titleTv = TextView(this).apply {
+                text = media.title
+                textSize = 14f
+                maxLines = 2
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor("#141414"))
+            }
+
+            val urlPreview = TextView(this).apply {
+                text = media.url.take(56)
+                textSize = 11f
+                maxLines = 1
+                setTextColor(Color.parseColor("#7A808A"))
+                setPadding(0, 4, 0, 14)
+            }
+
+            val btnRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.END
+            }
+
+            val playBtn = TextView(this).apply {
+                text = "▶ Play (2×)"
+                textSize = 13f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.WHITE)
+                background = roundBg(Color.parseColor("#181C24"), 24f)
+                setPadding(28, 14, 28, 14)
+                setOnClickListener {
+                    dialog.dismiss()
+                    BuiltInVideoPlayerDialog(
+                        activity = this@MainActivity,
+                        title = media.title,
+                        streamUrl = media.url,
+                        referer = media.referer,
+                        cookie = media.cookie,
+                        userAgent = media.userAgent,
+                        isLocalFile = false,
+                        onDownloadRequested = { downloadHelper.startVideoStreamDownload(media) }
+                    ).show()
+                }
+            }
+
+            val dlBtn = TextView(this).apply {
+                text = "⬇ Download"
+                textSize = 13f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.WHITE)
+                background = roundBg(Color.parseColor("#24C16B"), 24f)
+                setPadding(28, 14, 28, 14)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { leftMargin = 14 }
+                setOnClickListener {
+                    dialog.dismiss()
+                    downloadHelper.startVideoStreamDownload(media)
+                }
+            }
+
+            btnRow.addView(playBtn)
+            btnRow.addView(dlBtn)
+            card.addView(titleTv)
+            card.addView(urlPreview)
+            card.addView(btnRow)
+            container.addView(card)
+        }
+
+        dialog.setContentView(container)
+        dialog.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        dialog.show()
+    }
+
+    private fun openDownloadsScreen() {
+        downloadHelper.openDownloadsDialog { localVideoRecord ->
+            BuiltInVideoPlayerDialog(
+                activity = this,
+                title = localVideoRecord.title,
+                streamUrl = localVideoRecord.localPath,
+                isLocalFile = true
+            ).show()
+        }
     }
 
     private fun View.attachBounceClick(action: () -> Unit) {
@@ -520,8 +707,24 @@ class MainActivity : AppCompatActivity() {
         autoSwitch: Boolean = true,
         initialTitle: String = "Home"
     ) {
+        val tabId = System.nanoTime()
         val wv = WebView(this).apply {
             addJavascriptInterface(ZeroHomeBridge(), "ZeroHome")
+
+            setDownloadListener { dlUrl, userAgent, contentDisposition, mimeType, _ ->
+                val cookie = try {
+                    CookieManager.getInstance().getCookie(dlUrl)
+                } catch (_: Exception) {
+                    null
+                }
+                downloadHelper.enqueueBrowserFileDownload(
+                    url = dlUrl,
+                    userAgent = userAgent,
+                    contentDisposition = contentDisposition,
+                    mimeType = mimeType,
+                    cookie = cookie
+                )
+            }
 
             setOnTouchListener { _, event ->
                 val tabUrl = currentTab()?.url ?: ""
@@ -599,6 +802,7 @@ class MainActivity : AppCompatActivity() {
                 if (isPrivate) cacheMode = WebSettings.LOAD_NO_CACHE
             }
 
+            val defaultUa = settings.userAgentString
             CookieManager.getInstance().setAcceptCookie(true)
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, !block3pCookies)
 
@@ -647,6 +851,9 @@ class MainActivity : AppCompatActivity() {
                     } else {
                         pageUrl ?: ""
                     }
+                    if (tab != null && tab.url != actualUrl) {
+                        videoSniffer.clearTab(tab.id)
+                    }
                     tab?.url = actualUrl
                     persistOpenTabs()
 
@@ -657,6 +864,7 @@ class MainActivity : AppCompatActivity() {
 
                     if (currentTab()?.webView == view) {
                         setBarsVisible(true, force = true)
+                        updateMediaPillForCurrentTab()
                         if (!urlBar.hasFocus()) {
                             val display = if (isHomeUrl(actualUrl)) "" else actualUrl
                             urlBar.setText(if (isPrivate && display.isNotEmpty()) "🕶 $display" else display)
@@ -720,11 +928,28 @@ class MainActivity : AppCompatActivity() {
                     view: WebView?,
                     request: WebResourceRequest?
                 ): WebResourceResponse? {
-                    if (adBlockOn) {
-                        val fullUrl = request?.url?.toString() ?: return null
+                    if (request != null) {
+                        val fullUrl = request.url?.toString() ?: return null
                         val host = request.url?.host ?: return null
-                        if (adBlock.isUrlBlocked(fullUrl, host)) {
+
+                        if (adBlockOn && adBlock.isUrlBlocked(fullUrl, host)) {
                             return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                        }
+
+                        val tabSnapshot = tabs.find { it.id == tabId }
+                        val foundMedia = videoSniffer.inspectRequest(
+                            tabId = tabId,
+                            pageTitle = tabSnapshot?.title ?: "Stream",
+                            pageUrl = tabSnapshot?.url ?: "",
+                            defaultUserAgent = defaultUa,
+                            request = request
+                        )
+                        if (foundMedia) {
+                            runOnUiThread {
+                                if (currentTab()?.id == tabId) {
+                                    updateMediaPillForCurrentTab()
+                                }
+                            }
                         }
                     }
                     return super.shouldInterceptRequest(view, request)
@@ -732,7 +957,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val tab = TabItem(webView = wv, isPrivate = isPrivate, title = initialTitle, url = url)
+        val tab = TabItem(id = tabId, webView = wv, isPrivate = isPrivate, title = initialTitle, url = url)
         tabs.add(tab)
         tabCountBtn.text = tabs.size.toString()
         if (autoSwitch) {
@@ -743,6 +968,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun loadUrlInTab(tab: TabItem, targetUrl: String) {
+        videoSniffer.clearTab(tab.id)
+        if (currentTab() == tab) {
+            mediaSniffPill.visibility = View.GONE
+        }
         if (isHomeUrl(targetUrl)) {
             tab.url = HOME_INTERNAL_URL
             tab.title = "Home"
@@ -798,12 +1027,14 @@ class MainActivity : AppCompatActivity() {
         val display = if (isHomeUrl(target.url)) "" else target.url
         urlBar.setText(if (target.isPrivate && display.isNotEmpty()) "🕶 $display" else display)
         tabCountBtn.text = tabs.size.toString()
+        updateMediaPillForCurrentTab()
         persistOpenTabs()
     }
 
     private fun closeTab(index: Int) {
         if (index !in tabs.indices) return
         val removed = tabs.removeAt(index)
+        videoSniffer.clearTab(removed.id)
         removed.webView.destroy()
         if (tabs.isEmpty()) {
             createNewTab(HOME_INTERNAL_URL, isPrivate = false)
@@ -1292,6 +1523,14 @@ class MainActivity : AppCompatActivity() {
         sectionHeader("DATA")
         lateinit var historyCountTv: TextView
         val dataCard = hyperCard().apply {
+            val activeDl = downloadHelper.activeCount()
+            val totalDl = downloadHelper.getAllRecords().size
+            val dlLabel = if (activeDl > 0) "$activeDl active • $totalDl total ›" else "$totalDl items ›"
+            addView(valueRow("Downloads", dlLabel) {
+                dialog.dismiss()
+                openDownloadsScreen()
+            }.first)
+
             val (hRow, hTv) = valueRow("Browsing history", "${getHistory().size} sites ›") {
                 openHistoryDialog(dialog) {
                     historyCountTv.text = "${getHistory().size} sites ›"
@@ -1335,7 +1574,7 @@ class MainActivity : AppCompatActivity() {
         sectionHeader("ABOUT")
         lateinit var updateStatusTv: TextView
         val aboutCard = hyperCard().apply {
-            addView(valueRow("Browser", "Zero Browser v1.2.4").first)
+            addView(valueRow("Browser", "Zero Browser v1.2.5").first)
             addView(valueRow("Developer", "GUM SEI").first)
             addView(valueRow("GitHub", "github.com/Abinpj1") {
                 dialog.dismiss()
@@ -1635,12 +1874,12 @@ class MainActivity : AppCompatActivity() {
             try {
                 val jsonText = URL("https://api.github.com/repos/Abinpj1/Zero-browser-/releases/latest").readText()
                 val obj = JSONObject(jsonText)
-                val tag = obj.optString("tag_name", "v1.2.4")
+                val tag = obj.optString("tag_name", "v1.2.5")
                 val htmlUrl = obj.optString("html_url", "https://github.com/Abinpj1/Zero-browser-/releases")
-                if (tag != "v1.2.4" && tag != "1.2.4") {
+                if (tag != "v1.2.5" && tag != "1.2.5") {
                     onResult("New: $tag (Opening...)", htmlUrl)
                 } else {
-                    onResult("Up to date (v1.2.4)", null)
+                    onResult("Up to date (v1.2.5)", null)
                 }
             } catch (_: Exception) {
                 onResult("No releases published yet", null)
