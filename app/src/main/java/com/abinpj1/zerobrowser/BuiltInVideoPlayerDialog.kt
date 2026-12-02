@@ -264,16 +264,18 @@ class BuiltInVideoPlayerDialog(
             setOnClickListener { onClick() }
         }
 
-        val aspectBtn = miniToolBtn("Fit") {
+        lateinit var aspectBtn: TextView
+        aspectBtn = miniToolBtn("Fit") {
             aspectMode = (aspectMode + 1) % 3
             val labels = listOf("Fit", "Fill", "Stretch")
-            (it as TextView).text = labels[aspectMode]
+            aspectBtn.text = labels[aspectMode]
             applyAspectRatio()
         }
 
-        val bgAudioBtn = miniToolBtn("🎧") {
+        lateinit var bgAudioBtn: TextView
+        bgAudioBtn = miniToolBtn("🎧") {
             backgroundAudioOn = !backgroundAudioOn
-            (it as TextView).background = glassPillBg(
+            bgAudioBtn.background = glassPillBg(
                 if (backgroundAudioOn) Color.parseColor("#24C16B") else Color.parseColor("#66181C24"),
                 Color.parseColor("#33FFFFFF"),
                 24f,
