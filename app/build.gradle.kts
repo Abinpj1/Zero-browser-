@@ -11,8 +11,8 @@ android {
         applicationId = "com.abinpj1.zerobrowser"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.2.4"
+        versionCode = 6
+        versionName = "1.2.5"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -45,4 +45,10 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.biometric:biometric:1.1.0")
     implementation("androidx.swiperefreshlayout:swiperefreshlayout:1.1.0")
+
+    val media3Version = "1.11.1"
+    implementation("androidx.media3:media3-exoplayer:$media3Version")
+    implementation("androidx.media3:media3-exoplayer-hls:$media3Version")
+    implementation("androidx.media3:media3-exoplayer-dash:$media3Version")
+    implementation("androidx.media3:media3-datasource-okhttp:$media3Version")
 }
