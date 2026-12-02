@@ -28,6 +28,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.net.URL
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
@@ -47,6 +50,12 @@ class MainActivity : AppCompatActivity() {
     data class BookmarkItem(
         val title: String,
         val url: String
+    )
+
+    data class HistoryItem(
+        val title: String,
+        val url: String,
+        val time: Long
     )
 
     private lateinit var adBlock: AdBlockEngine
@@ -95,6 +104,16 @@ class MainActivity : AppCompatActivity() {
 
     private var isPrivateUnlocked = false
 
+    private val extraCosmeticJs = """
+        (function() {
+            if (document.getElementById('__zero_extra_cosmetic')) return;
+            const st = document.createElement('style');
+            st.id = '__zero_extra_cosmetic';
+            st.textContent = 'a[href*="gotaku"], [href*="gotaku"], [class*="promo-banner"], [class*="ad-slot"] { display: none !important; }';
+            (document.head || document.documentElement).appendChild(st);
+        })();
+    """.trimIndent()
+
     private fun isHomeUrl(u: String?): Boolean {
         if (u.isNullOrBlank()) return false
         val clean = u.trimEnd('/')
@@ -127,8 +146,13 @@ class MainActivity : AppCompatActivity() {
         adBlock = AdBlockEngine(this)
         buildMainUi()
 
-        val initialUrl = intent?.dataString ?: HOME_INTERNAL_URL
-        createNewTab(initialUrl, isPrivate = false)
+        val incomingUrl = intent?.dataString
+        if (!incomingUrl.isNullOrBlank()) {
+            restoreSavedTabs(switchToRestored = false)
+            createNewTab(incomingUrl, isPrivate = false)
+        } else if (!restoreSavedTabs(switchToRestored = true)) {
+            createNewTab(HOME_INTERNAL_URL, isPrivate = false)
+        }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -142,6 +166,63 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         })
+    }
+
+    override fun onPause() {
+        super.onPause()
+        persistOpenTabs()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        persistOpenTabs()
+    }
+
+    private fun persistOpenTabs() {
+        try {
+            val normalTabs = tabs.filter { !it.isPrivate }
+            if (normalTabs.isEmpty()) {
+                prefs.edit().remove("saved_tabs_json").putInt("saved_active_tab", 0).apply()
+                return
+            }
+            val arr = JSONArray()
+            var savedActive = 0
+            val current = currentTab()
+            normalTabs.forEachIndexed { idx, tab ->
+                if (tab == current) savedActive = idx
+                val safeUrl = if (isHomeUrl(tab.url)) HOME_INTERNAL_URL else tab.url
+                arr.put(JSONObject().apply {
+                    put("url", safeUrl)
+                    put("title", tab.title)
+                })
+            }
+            prefs.edit()
+                .putString("saved_tabs_json", arr.toString())
+                .putInt("saved_active_tab", savedActive)
+                .apply()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun restoreSavedTabs(switchToRestored: Boolean): Boolean {
+        val raw = prefs.getString("saved_tabs_json", null) ?: return false
+        return try {
+            val arr = JSONArray(raw)
+            if (arr.length() == 0) return false
+            val targetIdx = prefs.getInt("saved_active_tab", 0).coerceIn(0, arr.length() - 1)
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                val url = obj.optString("url", HOME_INTERNAL_URL).ifBlank { HOME_INTERNAL_URL }
+                val title = obj.optString("title", "Home")
+                createNewTab(url, isPrivate = false, autoSwitch = false, initialTitle = title)
+            }
+            if (switchToRestored && tabs.isNotEmpty()) {
+                switchToTab(targetIdx.coerceIn(0, tabs.lastIndex))
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun buildMainUi() {
@@ -405,7 +486,6 @@ class MainActivity : AppCompatActivity() {
                     Uri.parse(normalized).host?.removePrefix("www.") ?: "Site"
                 }
                 val list = getBookmarks().toMutableList()
-                // Prevent duplicate bookmarks for the same URL
                 val alreadyExists = list.any { it.url.trimEnd('/').equals(normalized.trimEnd('/'), ignoreCase = true) }
                 if (!alreadyExists) {
                     list.add(BookmarkItem(cleanTitle, normalized))
@@ -434,7 +514,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
-    private fun createNewTab(url: String, isPrivate: Boolean) {
+    private fun createNewTab(
+        url: String,
+        isPrivate: Boolean,
+        autoSwitch: Boolean = true,
+        initialTitle: String = "Home"
+    ) {
         val wv = WebView(this).apply {
             addJavascriptInterface(ZeroHomeBridge(), "ZeroHome")
 
@@ -525,13 +610,18 @@ class MainActivity : AppCompatActivity() {
                     }
                     if (adBlockOn && newProgress in 20..60 && !isHomeUrl(currentTab()?.url)) {
                         view?.evaluateJavascript(adBlock.earlyShieldJs, null)
+                        view?.evaluateJavascript(extraCosmeticJs, null)
                     }
                 }
 
                 override fun onReceivedTitle(view: WebView?, title: String?) {
                     val t = tabs.find { it.webView == view }
-                    if (t != null && !isHomeUrl(t.url)) {
-                        t.title = title ?: "Tab"
+                    if (t != null && !isHomeUrl(t.url) && !title.isNullOrBlank()) {
+                        t.title = title
+                        if (!t.isPrivate && t.url.startsWith("http")) {
+                            recordHistory(title, t.url)
+                        }
+                        persistOpenTabs()
                     }
                 }
 
@@ -558,9 +648,11 @@ class MainActivity : AppCompatActivity() {
                         pageUrl ?: ""
                     }
                     tab?.url = actualUrl
+                    persistOpenTabs()
 
                     if (adBlockOn && !isHomeUrl(actualUrl)) {
                         view?.evaluateJavascript(adBlock.earlyShieldJs, null)
+                        view?.evaluateJavascript(extraCosmeticJs, null)
                     }
 
                     if (currentTab()?.webView == view) {
@@ -579,6 +671,10 @@ class MainActivity : AppCompatActivity() {
                         if (adBlockOn) {
                             view?.evaluateJavascript(adBlock.earlyShieldJs, null)
                             view?.evaluateJavascript(adBlock.dynamicCosmeticAndYtJs, null)
+                            view?.evaluateJavascript(extraCosmeticJs, null)
+                        }
+                        if (tab != null && !tab.isPrivate && tab.url.startsWith("http")) {
+                            recordHistory(tab.title, tab.url)
                         }
                     }
                 }
@@ -636,10 +732,14 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val tab = TabItem(webView = wv, isPrivate = isPrivate, url = url)
+        val tab = TabItem(webView = wv, isPrivate = isPrivate, title = initialTitle, url = url)
         tabs.add(tab)
-        switchToTab(tabs.lastIndex)
+        tabCountBtn.text = tabs.size.toString()
+        if (autoSwitch) {
+            switchToTab(tabs.lastIndex)
+        }
         loadUrlInTab(tab, url)
+        persistOpenTabs()
     }
 
     private fun loadUrlInTab(tab: TabItem, targetUrl: String) {
@@ -658,6 +758,7 @@ class MainActivity : AppCompatActivity() {
             tab.url = targetUrl
             tab.webView.loadUrl(targetUrl)
         }
+        persistOpenTabs()
     }
 
     private fun reloadHomeTabs() {
@@ -697,6 +798,7 @@ class MainActivity : AppCompatActivity() {
         val display = if (isHomeUrl(target.url)) "" else target.url
         urlBar.setText(if (target.isPrivate && display.isNotEmpty()) "🕶 $display" else display)
         tabCountBtn.text = tabs.size.toString()
+        persistOpenTabs()
     }
 
     private fun closeTab(index: Int) {
@@ -708,6 +810,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             switchToTab((index - 1).coerceAtLeast(0))
         }
+        persistOpenTabs()
     }
 
     private fun currentTab(): TabItem? = tabs.getOrNull(activeIndex)
@@ -728,6 +831,7 @@ class MainActivity : AppCompatActivity() {
         loadUrlInTab(tab, normalizeUrl(raw))
     }
 
+    // --- Bookmarks Storage ---
     private fun getBookmarks(): List<BookmarkItem> {
         val raw = prefs.getString("bookmarks_json", "[]") ?: "[]"
         return try {
@@ -750,6 +854,51 @@ class MainActivity : AppCompatActivity() {
             })
         }
         prefs.edit().putString("bookmarks_json", arr.toString()).apply()
+    }
+
+    // --- Browsing History Storage ---
+    private fun getHistory(): List<HistoryItem> {
+        val raw = prefs.getString("history_json", "[]") ?: "[]"
+        return try {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).map { idx ->
+                val obj = arr.getJSONObject(idx)
+                HistoryItem(
+                    obj.optString("title", "Page"),
+                    obj.optString("url", ""),
+                    obj.optLong("time", 0L)
+                )
+            }.filter { it.url.startsWith("http") }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun saveHistory(list: List<HistoryItem>) {
+        val arr = JSONArray()
+        list.take(200).forEach {
+            arr.put(JSONObject().apply {
+                put("title", it.title)
+                put("url", it.url)
+                put("time", it.time)
+            })
+        }
+        prefs.edit().putString("history_json", arr.toString()).apply()
+    }
+
+    private fun recordHistory(rawTitle: String, rawUrl: String) {
+        if (!rawUrl.startsWith("http") || isHomeUrl(rawUrl)) return
+        val cleanTitle = rawTitle.trim().ifEmpty {
+            Uri.parse(rawUrl).host?.removePrefix("www.") ?: rawUrl
+        }
+        val list = getHistory().toMutableList()
+        if (list.isNotEmpty() && list[0].url == rawUrl) {
+            list[0] = HistoryItem(cleanTitle, rawUrl, System.currentTimeMillis())
+        } else {
+            list.removeAll { it.url == rawUrl }
+            list.add(0, HistoryItem(cleanTitle, rawUrl, System.currentTimeMillis()))
+        }
+        saveHistory(list)
     }
 
     private fun buildHomeHtml(): String {
@@ -1141,7 +1290,16 @@ class MainActivity : AppCompatActivity() {
 
         // DATA CARD
         sectionHeader("DATA")
+        lateinit var historyCountTv: TextView
         val dataCard = hyperCard().apply {
+            val (hRow, hTv) = valueRow("Browsing history", "${getHistory().size} sites ›") {
+                openHistoryDialog(dialog) {
+                    historyCountTv.text = "${getHistory().size} sites ›"
+                }
+            }
+            historyCountTv = hTv
+            addView(hRow)
+
             addView(valueRow("Clear cache", "") {
                 tabs.forEach { it.webView.clearCache(true) }
                 Toast.makeText(this@MainActivity, "Cache cleared", Toast.LENGTH_SHORT).show()
@@ -1162,6 +1320,8 @@ class MainActivity : AppCompatActivity() {
                         it.webView.clearCache(true)
                         it.webView.clearHistory()
                     }
+                    saveHistory(emptyList())
+                    historyCountTv.text = "0 sites ›"
                     CookieManager.getInstance().removeAllCookies(null)
                     WebStorage.getInstance().deleteAllData()
                     Toast.makeText(this@MainActivity, "All browsing data cleared", Toast.LENGTH_SHORT).show()
@@ -1175,7 +1335,7 @@ class MainActivity : AppCompatActivity() {
         sectionHeader("ABOUT")
         lateinit var updateStatusTv: TextView
         val aboutCard = hyperCard().apply {
-            addView(valueRow("Browser", "Zero Browser v1.2.3").first)
+            addView(valueRow("Browser", "Zero Browser v1.2.4").first)
             addView(valueRow("Developer", "GUM SEI").first)
             addView(valueRow("GitHub", "github.com/Abinpj1") {
                 dialog.dismiss()
@@ -1200,6 +1360,153 @@ class MainActivity : AppCompatActivity() {
 
         scroll.addView(page)
         dialog.setContentView(scroll)
+        dialog.show()
+    }
+
+    private fun openHistoryDialog(
+        parentSettingsDialog: Dialog? = null,
+        onHistoryChanged: (() -> Unit)? = null
+    ) {
+        val dialog = Dialog(this, android.R.style.Theme_DeviceDefault_Light_NoActionBar_Fullscreen)
+        val rootLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#F2F4F7"))
+            setPadding(40, 36, 40, 36)
+        }
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, 28)
+        }
+        val backBtn = TextView(this).apply {
+            text = "‹"
+            textSize = 24f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#111111"))
+            gravity = Gravity.CENTER
+            background = roundBg(Color.WHITE, 45f)
+            layoutParams = LinearLayout.LayoutParams(96, 96)
+            attachBounceClick { dialog.dismiss() }
+        }
+        val titleTv = TextView(this).apply {
+            text = "History"
+            textSize = 19f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#111111"))
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val clearBtn = TextView(this).apply {
+            text = "Clear"
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#E53935"))
+            gravity = Gravity.CENTER
+            background = roundBg(Color.WHITE, 36f)
+            setPadding(24, 14, 24, 14)
+        }
+        header.addView(backBtn)
+        header.addView(titleTv)
+        header.addView(clearBtn)
+        rootLayout.addView(header)
+
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+        val listContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        scroll.addView(listContainer)
+        rootLayout.addView(scroll)
+
+        val timeFmt = SimpleDateFormat("MMM d, h:mm a", Locale.getDefault())
+
+        fun renderHistoryList() {
+            listContainer.removeAllViews()
+            val items = getHistory()
+            if (items.isEmpty()) {
+                listContainer.addView(TextView(this).apply {
+                    text = "No browsing history yet"
+                    textSize = 15f
+                    setTextColor(Color.parseColor("#7A808A"))
+                    gravity = Gravity.CENTER
+                    setPadding(0, 140, 0, 0)
+                })
+                return
+            }
+            items.forEachIndexed { idx, item ->
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = roundBg(Color.WHITE, 32f)
+                    setPadding(32, 22, 20, 22)
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = 16 }
+                    setOnClickListener {
+                        dialog.dismiss()
+                        parentSettingsDialog?.dismiss()
+                        currentTab()?.let { loadUrlInTab(it, item.url) }
+                    }
+                }
+                val textCol = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                val hTitle = TextView(this).apply {
+                    text = item.title
+                    textSize = 15f
+                    maxLines = 1
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(Color.parseColor("#141414"))
+                }
+                val hSub = TextView(this).apply {
+                    val whenStr = if (item.time > 0L) " • ${timeFmt.format(Date(item.time))}" else ""
+                    text = item.url.removePrefix("https://").removePrefix("http://").take(42) + whenStr
+                    textSize = 12f
+                    maxLines = 1
+                    setTextColor(Color.parseColor("#7A808A"))
+                    setPadding(0, 4, 0, 0)
+                }
+                textCol.addView(hTitle)
+                textCol.addView(hSub)
+
+                val delBtn = TextView(this).apply {
+                    text = "✕"
+                    textSize = 15f
+                    setTextColor(Color.parseColor("#8E9299"))
+                    setPadding(24, 12, 12, 12)
+                    setOnClickListener {
+                        val updated = getHistory().toMutableList()
+                        if (idx in updated.indices) {
+                            updated.removeAt(idx)
+                            saveHistory(updated)
+                            onHistoryChanged?.invoke()
+                            renderHistoryList()
+                        }
+                    }
+                }
+                card.addView(textCol)
+                card.addView(delBtn)
+                listContainer.addView(card)
+            }
+        }
+
+        clearBtn.attachBounceClick {
+            saveHistory(emptyList())
+            onHistoryChanged?.invoke()
+            renderHistoryList()
+            Toast.makeText(this, "History cleared", Toast.LENGTH_SHORT).show()
+        }
+
+        renderHistoryList()
+        dialog.setContentView(rootLayout)
         dialog.show()
     }
 
@@ -1328,12 +1635,12 @@ class MainActivity : AppCompatActivity() {
             try {
                 val jsonText = URL("https://api.github.com/repos/Abinpj1/Zero-browser-/releases/latest").readText()
                 val obj = JSONObject(jsonText)
-                val tag = obj.optString("tag_name", "v1.2.3")
+                val tag = obj.optString("tag_name", "v1.2.4")
                 val htmlUrl = obj.optString("html_url", "https://github.com/Abinpj1/Zero-browser-/releases")
-                if (tag != "v1.2.3" && tag != "1.2.3") {
+                if (tag != "v1.2.4" && tag != "1.2.4") {
                     onResult("New: $tag (Opening...)", htmlUrl)
                 } else {
-                    onResult("Up to date (v1.2.3)", null)
+                    onResult("Up to date (v1.2.4)", null)
                 }
             } catch (_: Exception) {
                 onResult("No releases published yet", null)
