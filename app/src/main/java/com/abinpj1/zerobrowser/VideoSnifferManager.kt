@@ -22,7 +22,11 @@ class VideoSnifferManager {
         val cookie: String,
         val userAgent: String,
         val priority: Int = 50,
-        val detectedAt: Long = System.currentTimeMillis()
+        val detectedAt: Long = System.currentTimeMillis(),
+        val durationSec: Int = -1,
+        val audioUrl: String = "",   // separate audio playlist that belongs to this video (if any)
+        val masterUrl: String = "",  // the master playlist this quality came from (if any)
+        val isLive: Boolean = false
     )
 
     private val tabMediaMap = ConcurrentHashMap<Long, MutableList<SniffedMedia>>()
@@ -34,6 +38,10 @@ class VideoSnifferManager {
         "/manifest", "/master", "/playlist", "/chunklist", "/index.m3u8",
         "/hls/", "/dash/", "mime=video", "format=m3u8", "type=m3u8"
     )
+    private val staticAssetExtensions = listOf(
+        ".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".woff", ".woff2",
+        ".ttf", ".otf", ".json", ".html", ".htm", ".pdf", ".zip", ".apk", ".mp3", ".aac", ".m4a", ".ogg", ".wav"
+    )
     private val videoMimeHints = listOf(
         "application/vnd.apple.mpegurl",
         "application/x-mpegurl",
@@ -42,10 +50,49 @@ class VideoSnifferManager {
         "video/x-matroska",
         "application/dash+xml"
     )
-    private val adUrlBlacklist = listOf(
-        "doubleclick", "googlesyndication", "adsystem", "adserver", "preroll",
-        "vast", "vmap", "teaser", "promo", "trailer", "640x366", "426x240", "256x144"
+    // Hosts that only ever serve adverts
+    private val adHostParts = listOf(
+        "doubleclick", "googlesyndication", "googleadservices", "adservice.google", "imasdk",
+        "adsystem", "adnxs", "adsrvr", "moatads", "scorecardresearch", "taboola", "outbrain",
+        "popads", "exoclick", "juicyads", "trafficjunky", "propellerads", "adserver", "adtech",
+        "pubmatic", "rubiconproject", "openx.net", "criteo", "smaato", "spotx", "springserve",
+        "freewheel", "jwpltx"
     )
+
+    // Whole-word markers inside the path / query of a link (so "uploads" or "shadow" never match)
+    private val adTokenRegex = Regex("(^|[/_.=?&-])(vast|vmap|preroll|midroll|postroll|adtag|adbreak|adunit|ads)([/_.=?&-]|$)")
+    private val decoyTokenRegex = Regex("(^|[/_.=?&-])(trailer|teaser|promo|sample)([/_.=?&-]|$)")
+
+    private fun hostAndRest(lowerUrl: String): Pair<String, String> {
+        val afterScheme = lowerUrl.substringAfter("://", lowerUrl)
+        val host = afterScheme.substringBefore('/').substringBefore('?')
+        return Pair(host, afterScheme.substring(host.length))
+    }
+
+    private fun isAdUrl(lowerUrl: String): Boolean {
+        val (host, rest) = hostAndRest(lowerUrl)
+        if (adHostParts.any { host.contains(it) }) return true
+        return adTokenRegex.containsMatchIn(rest)
+    }
+
+    private fun isDecoyUrl(lowerUrl: String): Boolean {
+        val (_, rest) = hostAndRest(lowerUrl)
+        return decoyTokenRegex.containsMatchIn(rest)
+    }
+
+    private fun formatDuration(sec: Int): String {
+        val h = sec / 3600
+        val m = (sec % 3600) / 60
+        val s = sec % 60
+        return if (h > 0) String.format(Locale.US, "%d:%02d:%02d", h, m, s)
+        else String.format(Locale.US, "%d:%02d", m, s)
+    }
+
+    private fun durationTag(sec: Int, live: Boolean): String = when {
+        live -> " • LIVE"
+        sec > 0 -> " • ${formatDuration(sec)}"
+        else -> ""
+    }
 
     fun inspectRequest(
         tabId: Long,
@@ -65,7 +112,7 @@ class VideoSnifferManager {
 
         // Skip raw media segments & subtitles
         if (path.endsWith(".ts") || path.endsWith(".m4s") || path.endsWith(".vtt") || path.endsWith(".srt")) return
-        if (adUrlBlacklist.any { lowerUrl.contains(it) }) return
+        if (isAdUrl(lowerUrl)) return
 
         val referer = request.requestHeaders?.entries
             ?.firstOrNull { it.key.equals("Referer", ignoreCase = true) }
@@ -134,11 +181,19 @@ class VideoSnifferManager {
 
         val matchedExt = videoExtensions.firstOrNull { ext ->
             path.endsWith(ext) || lowerUrl.contains("$ext?") || lowerUrl.contains("$ext&")
-        }
+        } ?: (if (lowerUrl.contains("m3u8")) ".m3u8" else null)
         val matchedKeyword = streamPathKeywords.firstOrNull { lowerUrl.contains(it) }
         val matchedMime = videoMimeHints.firstOrNull { acceptHeader.contains(it) }
 
-        if (matchedExt == null && matchedKeyword == null && matchedMime == null) return
+        // A <video> element asks for its file with "Range: bytes=0-". That catches videos
+        // whose link has no ".mp4" in it (like /video/123 or /stream?id=abc).
+        val rangeHeader = request.requestHeaders?.entries
+            ?.firstOrNull { it.key.equals("Range", ignoreCase = true) }
+            ?.value?.lowercase() ?: ""
+        val looksLikeMediaRange = rangeHeader.startsWith("bytes=0-") &&
+            staticAssetExtensions.none { path.endsWith(it) }
+
+        if (matchedExt == null && matchedKeyword == null && matchedMime == null && !looksLikeMediaRange) return
 
         val seen = seenUrlsPerTab.getOrPut(tabId) { ConcurrentHashMap.newKeySet() }
         if (!seen.add(fullUrl)) return
@@ -156,12 +211,18 @@ class VideoSnifferManager {
         val cleanBase = cleanPageTitle(pageTitle, uri)
 
         // Add immediately so the pill ALWAYS appears even if CDN blocks background probes
-        val initialPriority = if (typeLabel == "HLS" || typeLabel == "DASH") 92 else 75
+        val decoy = isDecoyUrl(lowerUrl)
+        val initialPriority = when {
+            decoy -> 18
+            typeLabel == "HLS" || typeLabel == "DASH" -> 92
+            else -> 75
+        }
+        val decoyTag = if (decoy) "[Promo] " else ""
         val added = addOrReplaceMedia(
             tabId = tabId,
             media = SniffedMedia(
                 url = fullUrl,
-                title = "$cleanBase ($qTag$typeLabel)",
+                title = "$decoyTag$cleanBase ($qTag$typeLabel)",
                 typeLabel = typeLabel,
                 qualityLabel = quality,
                 referer = referer,
@@ -185,19 +246,21 @@ class VideoSnifferManager {
         frameUrl: String,
         rawMediaUrl: String,
         defaultUserAgent: String,
+        kindHint: String = "",
         onMediaAdded: () -> Unit
     ) {
         if (!rawMediaUrl.startsWith("http")) return
         val lower = rawMediaUrl.lowercase()
         if (lower.endsWith(".ts") || lower.endsWith(".m4s") || lower.endsWith(".vtt")) return
         if (lower.contains("googlevideo.com") || lower.contains("youtube.com")) return
-        if (adUrlBlacklist.any { lower.contains(it) }) return
+        if (isAdUrl(lower)) return
 
         val seen = seenUrlsPerTab.getOrPut(tabId) { ConcurrentHashMap.newKeySet() }
         if (!seen.add(rawMediaUrl)) return
 
         val uri = try { Uri.parse(rawMediaUrl) } catch (_: Exception) { return }
         val typeLabel = when {
+            kindHint == "HLS" || kindHint == "DASH" || kindHint == "MKV" || kindHint == "WEBM" || kindHint == "MP4" -> kindHint
             lower.contains(".m3u8") || lower.contains("m3u8") -> "HLS"
             lower.contains(".mpd") -> "DASH"
             lower.contains(".mkv") -> "MKV"
@@ -242,6 +305,10 @@ class VideoSnifferManager {
         ua: String,
         onMediaAdded: () -> Unit
     ) {
+        if (typeLabel == "HLS") {
+            enrichHls(tabId, cleanBase, urlStr, referer, origin, cookie, ua, onMediaAdded)
+            return
+        }
         try {
             val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 8000
@@ -258,6 +325,12 @@ class VideoSnifferManager {
             val code = conn.responseCode
             if (code !in 200..299 && code != 206) {
                 conn.disconnect()
+                return
+            }
+            val probeType = conn.contentType?.lowercase(Locale.US) ?: ""
+            if (probeType.startsWith("audio/") || probeType.startsWith("image/") || probeType.startsWith("text/html")) {
+                conn.disconnect()
+                removeMedia(tabId, urlStr)
                 return
             }
 
@@ -318,7 +391,7 @@ class VideoSnifferManager {
                 conn.disconnect()
 
                 if (totalBytes > 0L) {
-                    val isSmallDecoy = totalBytes < 5L * 1024L * 1024L
+                    val isSmallDecoy = totalBytes < 5L * 1024L * 1024L || isDecoyUrl(urlStr.lowercase())
                     val sizeTag = formatSize(totalBytes)
                     val quality = extractQualityHint(urlStr)
                     val qTag = if (quality.isNotEmpty()) "$quality • " else ""
@@ -345,6 +418,118 @@ class VideoSnifferManager {
         }
     }
 
+    /** Reads an HLS playlist to learn its qualities, separate audio track and total length. */
+    private fun enrichHls(
+        tabId: Long,
+        cleanBase: String,
+        urlStr: String,
+        referer: String,
+        origin: String,
+        cookie: String,
+        ua: String,
+        onMediaAdded: () -> Unit
+    ) {
+        try {
+            val h = StreamHeaders(ua, referer, origin, cookie)
+            val body = Net.readText(urlStr, h)
+
+            if (body.contains("#EXT-X-STREAM-INF")) {
+                val master = HlsParse.parseMaster(body, urlStr)
+                if (master.variants.isEmpty()) return
+                val sorted = master.variants.sortedByDescending { it.height.toLong() * 100_000_000L + it.bandwidth }
+
+                var dur = -1
+                var live = false
+                try {
+                    val mediaText = Net.readText(sorted.first().url, h)
+                    dur = HlsParse.durationSeconds(mediaText)
+                    live = !mediaText.contains("#EXT-X-ENDLIST")
+                } catch (_: Exception) {
+                }
+                val tail = durationTag(dur, live)
+
+                addOrReplaceMedia(
+                    tabId,
+                    SniffedMedia(
+                        url = urlStr,
+                        title = "$cleanBase (Auto • HLS$tail)",
+                        typeLabel = "HLS",
+                        qualityLabel = "Auto",
+                        referer = referer,
+                        origin = origin,
+                        cookie = cookie,
+                        userAgent = ua,
+                        priority = 92,
+                        durationSec = dur,
+                        audioUrl = HlsParse.pickAudio(master, sorted.first().audioGroup) ?: "",
+                        isLive = live
+                    )
+                )
+
+                if (sorted.size >= 2) {
+                    for (v in sorted) {
+                        val q = if (v.height > 0) "${v.height}p" else when {
+                            v.bandwidth > 3_500_000L -> "1080p"
+                            v.bandwidth > 1_500_000L -> "720p"
+                            v.bandwidth > 700_000L -> "480p"
+                            else -> "360p"
+                        }
+                        val prio = when {
+                            q.startsWith("2160") || q.startsWith("1440") || q.startsWith("1080") -> 99
+                            q.startsWith("720") -> 96
+                            q.startsWith("480") -> 90
+                            else -> 84
+                        }
+                        addOrReplaceMedia(
+                            tabId,
+                            SniffedMedia(
+                                url = v.url,
+                                title = "$cleanBase ($q • HLS$tail)",
+                                typeLabel = "HLS",
+                                qualityLabel = q,
+                                referer = referer,
+                                origin = origin,
+                                cookie = cookie,
+                                userAgent = ua,
+                                priority = prio,
+                                durationSec = dur,
+                                audioUrl = HlsParse.pickAudio(master, v.audioGroup) ?: "",
+                                masterUrl = urlStr,
+                                isLive = live
+                            )
+                        )
+                    }
+                }
+                onMediaAdded()
+            } else if (body.contains("#EXTINF")) {
+                val dur = HlsParse.durationSeconds(body)
+                val live = !body.contains("#EXT-X-ENDLIST")
+                val list = tabMediaMap[tabId] ?: return
+                synchronized(list) {
+                    val idx = list.indexOfFirst { it.url == urlStr }
+                    if (idx >= 0) {
+                        val old = list[idx]
+                        val qTag = if (old.qualityLabel.isNotEmpty()) "${old.qualityLabel} • " else ""
+                        list[idx] = old.copy(
+                            title = "$cleanBase (${qTag}HLS${durationTag(dur, live)})",
+                            durationSec = dur,
+                            isLive = live
+                        )
+                    }
+                }
+                onMediaAdded()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun removeMedia(tabId: Long, url: String) {
+        val list = tabMediaMap[tabId] ?: return
+        synchronized(list) {
+            list.removeAll { it.url == url }
+        }
+    }
+
     private fun addOrReplaceMedia(tabId: Long, media: SniffedMedia): Boolean {
         val list = tabMediaMap.getOrPut(tabId) { mutableListOf() }
         synchronized(list) {
@@ -364,8 +549,13 @@ class VideoSnifferManager {
 
     fun getMediaForTab(tabId: Long): List<SniffedMedia> {
         val list = tabMediaMap[tabId] ?: return emptyList()
-        synchronized(list) {
-            return list.toList()
+        val copy = synchronized(list) { list.toList() }
+        val longest = copy.maxOfOrNull { it.durationSec } ?: -1
+        val hasStrong = copy.any { it.priority >= 60 }
+        return copy.filter { m ->
+            val shortClip = longest >= 120 && m.durationSec in 1..59
+            val weakDecoy = hasStrong && m.priority <= 20
+            !shortClip && !weakDecoy
         }
     }
 

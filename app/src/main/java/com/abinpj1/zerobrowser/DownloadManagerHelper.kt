@@ -4,6 +4,7 @@ import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.app.Dialog
 import android.app.DownloadManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.database.Cursor
@@ -11,14 +12,13 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.provider.MediaStore
+import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
 import android.view.View
-import android.view.KeyEvent
-import android.view.animation.DecelerateInterpolator
-import android.view.animation.OvershootInterpolator
 import android.view.animation.AccelerateDecelerateInterpolator
 import android.view.animation.LinearInterpolator
 import android.webkit.MimeTypeMap
@@ -28,6 +28,7 @@ import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
@@ -43,18 +44,28 @@ class DownloadManagerHelper(private val context: Context) {
         val id: String,
         val category: Category,
         val title: String,
-        val fileName: String,
-        val localPath: String,
+        var fileName: String,
+        var localPath: String,
         val sourceUrl: String,
-        val mimeType: String,
+        var mimeType: String,
         var status: Status,
         var progress: Int = 0, // 0..100
         var downloadedBytes: Long = 0L,
         var totalBytes: Long = -1L,
         var speedBytesPerSec: Long = 0L,
         var systemDownloadId: Long = -1L,
-        val createdAt: Long = System.currentTimeMillis()
-    )
+        val createdAt: Long = System.currentTimeMillis(),
+        var contentUri: String = "",
+        var partsTotal: Int = 0,
+        var partsDone: Int = 0,
+        var phase: String = "",
+        var error: String = "",
+        var adSkipped: Int = 0
+    ) {
+        /** What the player should open: the saved content link if there is one, otherwise the file path. */
+        val playTarget: String
+            get() = if (contentUri.isNotEmpty()) contentUri else localPath
+    }
 
     private val prefs by lazy { context.getSharedPreferences("zero_prefs", Context.MODE_PRIVATE) }
     private val executor = Executors.newFixedThreadPool(3)
@@ -65,6 +76,7 @@ class DownloadManagerHelper(private val context: Context) {
         loadSavedRecords().forEach { rec ->
             if (rec.status == Status.DOWNLOADING && rec.systemDownloadId == -1L) {
                 rec.status = Status.FAILED
+                rec.error = "Interrupted (the app was closed)"
             }
             activeRecords[rec.id] = rec
         }
@@ -143,25 +155,42 @@ class DownloadManagerHelper(private val context: Context) {
     }
 
     // --- 2. Sniffed Video & HLS (.m3u8) Stream Downloader ---
-    fun startVideoStreamDownload(media: VideoSnifferManager.SniffedMedia) {
-        val safeBase = media.title
-            .replace(Regex("[^a-zA-Z0-9._ -]"), "_")
-            .trim()
+    private val retryMedia = ConcurrentHashMap<String, VideoSnifferManager.SniffedMedia>()
+
+    private class Published(val path: String, val uri: String, val name: String, val size: Long)
+
+    private fun cleanFileBase(title: String): String {
+        val noTail = title.replace(Regex("\\s*\\(.*\\)\\s*$"), "")
+        val cleaned = noTail
+            .replace(Regex("[^\\p{L}\\p{N}._ -]"), "_")
+            .replace(Regex("_+"), "_")
+            .trim(' ', '_', '.')
             .take(48)
-            .ifEmpty { "Zero_Video_${System.currentTimeMillis()}" }
+        return cleaned.ifEmpty { "Zero_Video" }
+    }
+
+    fun startVideoStreamDownload(media: VideoSnifferManager.SniffedMedia) {
+        if (media.typeLabel == "DASH") {
+            Toast.makeText(context, "DASH (.mpd) streams are not supported yet. Pick another entry.", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (media.isLive) {
+            Toast.makeText(context, "Live stream: only what is available right now will be saved.", Toast.LENGTH_LONG).show()
+        }
 
         val isHls = media.typeLabel == "HLS" || media.url.lowercase().contains(".m3u8")
-        val ext = if (isHls) "ts" else when (media.typeLabel) {
+        val ext = if (isHls) "mp4" else when (media.typeLabel) {
             "MKV" -> "mkv"
             "WEBM" -> "webm"
             else -> "mp4"
         }
-        val fileName = "${safeBase}_${System.currentTimeMillis() % 10000}.$ext"
-        val outDir = File(
-            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-            "ZeroBrowser/Videos"
-        ).apply { mkdirs() }
-        val outFile = File(outDir, fileName)
+        val mime = when (ext) {
+            "mkv" -> "video/x-matroska"
+            "webm" -> "video/webm"
+            else -> "video/mp4"
+        }
+        val base = cleanFileBase(media.title)
+        val fileName = "${base}_${System.currentTimeMillis() % 10000}.$ext"
 
         val id = "vid_${System.nanoTime()}"
         val record = DownloadRecord(
@@ -169,152 +198,203 @@ class DownloadManagerHelper(private val context: Context) {
             category = Category.VIDEO,
             title = media.title,
             fileName = fileName,
-            localPath = outFile.absolutePath,
+            localPath = "",
             sourceUrl = media.url,
-            mimeType = if (isHls) "video/mp2t" else "video/mp4",
-            status = Status.DOWNLOADING
+            mimeType = mime,
+            status = Status.DOWNLOADING,
+            phase = "Reading playlist"
         )
         activeRecords[id] = record
+        retryMedia[id] = media
         persistRecords()
-        Toast.makeText(context, "Started video download: $fileName", Toast.LENGTH_SHORT).show()
+        Toast.makeText(context, "Started: $fileName", Toast.LENGTH_SHORT).show()
 
-        executor.execute {
-            try {
-                if (isHls) {
-                    downloadHlsStream(record, media, outFile)
-                } else {
-                    downloadDirectStream(record, media, outFile)
-                }
-                record.status = Status.COMPLETED
-                record.progress = 100
+        executor.execute { runVideoJob(record, media, isHls) }
+    }
+
+    fun retryDownload(id: String) {
+        val media = retryMedia[id] ?: return
+        activeRecords.remove(id)
+        retryMedia.remove(id)
+        persistRecords()
+        startVideoStreamDownload(media)
+    }
+
+    private fun runVideoJob(record: DownloadRecord, media: VideoSnifferManager.SniffedMedia, isHls: Boolean) {
+        val baseDir = context.getExternalFilesDir(null) ?: context.cacheDir
+        val work = File(baseDir, "dl_tmp/${record.id}").apply { mkdirs() }
+        val cancelled: () -> Boolean = {
+            !activeRecords.containsKey(record.id) || record.status != Status.DOWNLOADING
+        }
+        val headers = StreamHeaders(media.userAgent, media.referer, media.origin, media.cookie)
+        val progress = JobProgress { p -> applyProgress(record, p, isHls) }
+
+        try {
+            // file to save, the name to save it under, and its type
+            val toSave = ArrayList<Triple<File, String, String>>()
+
+            if (isHls) {
+                val res = HlsDownloader.download(media.url, media.audioUrl, headers, work, progress, cancelled)
+                record.adSkipped = res.adSkipped
                 record.speedBytesPerSec = 0L
-                persistRecords()
-                mainHandler.post {
-                    Toast.makeText(context, "Saved: ${record.fileName}", Toast.LENGTH_SHORT).show()
+                record.phase = "Converting to MP4"
+
+                val merged = File(work, "merged.mp4")
+                val ok = Remux.toMp4(res.video, res.audio, merged, cancelled)
+                if (cancelled()) throw DownloadCancelled()
+
+                if (ok) {
+                    toSave.add(Triple(merged, record.fileName, "video/mp4"))
+                } else {
+                    // Could not build one MP4: keep the joined video (and the sound, if it was separate)
+                    val stem = record.fileName.substringBeforeLast('.')
+                    if (res.fmp4) {
+                        toSave.add(Triple(res.video, "$stem.mp4", "video/mp4"))
+                    } else {
+                        toSave.add(Triple(res.video, "$stem.ts", "video/mp2t"))
+                    }
+                    val audioFile = res.audio
+                    if (audioFile != null) {
+                        if (res.fmp4) {
+                            toSave.add(Triple(audioFile, "${stem}_audio.m4a", "audio/mp4"))
+                        } else {
+                            toSave.add(Triple(audioFile, "${stem}_audio.aac", "audio/aac"))
+                        }
+                    }
                 }
-            } catch (_: Exception) {
+            } else {
+                val out = File(work, "download.bin")
+                DirectDownloader.download(media.url, headers, out, progress, cancelled)
+                toSave.add(Triple(out, record.fileName, record.mimeType))
+            }
+
+            if (cancelled()) throw DownloadCancelled()
+            record.phase = "Saving"
+            record.speedBytesPerSec = 0L
+
+            var first: Published? = null
+            for ((file, name, mime) in toSave) {
+                val pub = publishToDownloads(file, name, mime, "ZeroBrowser/Videos")
+                if (first == null) first = pub
+            }
+            val saved = first ?: throw IOException("Could not save the file")
+
+            record.fileName = saved.name
+            record.localPath = saved.path
+            record.contentUri = saved.uri
+            record.mimeType = toSave.first().third
+            record.downloadedBytes = saved.size
+            record.totalBytes = saved.size
+            record.progress = 100
+            record.speedBytesPerSec = 0L
+            record.phase = ""
+            record.error = ""
+            record.status = Status.COMPLETED
+            retryMedia.remove(record.id)
+            persistRecords()
+
+            val note = if (record.adSkipped > 0) " (skipped ${record.adSkipped} ad parts)" else ""
+            mainHandler.post {
+                Toast.makeText(context, "Saved: ${record.fileName}$note", Toast.LENGTH_LONG).show()
+            }
+        } catch (_: DownloadCancelled) {
+            // The person removed this download, nothing more to do.
+        } catch (e: Exception) {
+            if (activeRecords.containsKey(record.id)) {
                 record.status = Status.FAILED
                 record.speedBytesPerSec = 0L
+                record.phase = ""
+                record.error = e.message ?: e.javaClass.simpleName
                 persistRecords()
             }
+        } finally {
+            try {
+                work.deleteRecursively()
+            } catch (_: Exception) {
+            }
         }
     }
 
-    private fun openConnection(urlStr: String, media: VideoSnifferManager.SniffedMedia): HttpURLConnection {
-        val conn = URL(urlStr).openConnection() as HttpURLConnection
-        conn.connectTimeout = 15000
-        conn.readTimeout = 20000
-        conn.instanceFollowRedirects = true
-        if (media.userAgent.isNotBlank()) conn.setRequestProperty("User-Agent", media.userAgent)
-        if (media.referer.isNotBlank()) conn.setRequestProperty("Referer", media.referer)
-        if (media.cookie.isNotBlank()) conn.setRequestProperty("Cookie", media.cookie)
-        return conn
+    private fun applyProgress(record: DownloadRecord, p: JobProgress, isHls: Boolean) {
+        val total = p.partsTotal.get()
+        val done = p.partsDone.get()
+        val bytes = p.bytes.get()
+        record.partsTotal = total
+        record.partsDone = done
+        record.downloadedBytes = bytes
+        record.speedBytesPerSec = p.speed
+        if (p.phase.isNotEmpty()) record.phase = p.phase
+        if (isHls) {
+            record.progress = if (total > 0) ((done * 100) / total).coerceIn(0, 99) else 0
+            record.totalBytes = if (done > 0 && total > 0) (bytes * total) / done else -1L
+        } else if (p.totalBytes > 0L) {
+            record.totalBytes = p.totalBytes
+            record.progress = ((bytes * 100L) / p.totalBytes).toInt().coerceIn(0, 99)
+        }
     }
 
-    private fun downloadDirectStream(
-        record: DownloadRecord,
-        media: VideoSnifferManager.SniffedMedia,
-        outFile: File
-    ) {
-        val conn = openConnection(media.url, media)
-        val total = conn.contentLengthLong
-        record.totalBytes = total
-
-        var downloaded = 0L
-        var lastTickTime = System.currentTimeMillis()
-        var bytesSinceTick = 0L
-
-        conn.inputStream.use { input ->
-            FileOutputStream(outFile).use { output ->
-                val buf = ByteArray(32 * 1024)
-                var read: Int
-                while (input.read(buf).also { read = it } != -1) {
-                    if (record.status == Status.FAILED) return
-                    output.write(buf, 0, read)
-                    downloaded += read
-                    bytesSinceTick += read
-                    record.downloadedBytes = downloaded
-
-                    val now = System.currentTimeMillis()
-                    if (now - lastTickTime >= 600L) {
-                        record.speedBytesPerSec = (bytesSinceTick * 1000L) / (now - lastTickTime).coerceAtLeast(1L)
-                        bytesSinceTick = 0L
-                        lastTickTime = now
-                        if (total > 0L) {
-                            record.progress = ((downloaded * 100L) / total).toInt().coerceIn(1, 99)
+    /**
+     * Puts a finished file into the phone's public Downloads/ZeroBrowser/Videos folder.
+     * Android 10+ needs MediaStore for that. If it is not possible, the file stays in the app's own folder.
+     */
+    private fun publishToDownloads(src: File, displayName: String, mime: String, subFolder: String): Published {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val resolver = context.contentResolver
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/" + subFolder)
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                if (uri != null) {
+                    var copied = false
+                    try {
+                        resolver.openOutputStream(uri)?.use { os ->
+                            src.inputStream().use { it.copyTo(os, 256 * 1024) }
+                        }
+                        copied = true
+                    } finally {
+                        if (!copied) {
+                            try {
+                                resolver.delete(uri, null, null)
+                            } catch (_: Exception) {
+                            }
                         }
                     }
-                }
-            }
-        }
-    }
+                    val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+                    resolver.update(uri, done, null, null)
 
-    private fun downloadHlsStream(
-        record: DownloadRecord,
-        media: VideoSnifferManager.SniffedMedia,
-        outFile: File
-    ) {
-        var playlistUrl = media.url
-        var playlistText = openConnection(playlistUrl, media).inputStream.bufferedReader().readText()
-
-        // If master playlist, pick the highest bandwidth variant
-        if (playlistText.contains("#EXT-X-STREAM-INF")) {
-            val lines = playlistText.lines()
-            var bestBandwidth = -1L
-            var bestUri: String? = null
-            for (i in lines.indices) {
-                val line = lines[i].trim()
-                if (line.startsWith("#EXT-X-STREAM-INF")) {
-                    val bw = Regex("BANDWIDTH=(\\d+)").find(line)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
-                    val nextLine = lines.getOrNull(i + 1)?.trim().orEmpty()
-                    if (nextLine.isNotEmpty() && !nextLine.startsWith("#") && bw >= bestBandwidth) {
-                        bestBandwidth = bw
-                        bestUri = nextLine
+                    var finalName = displayName
+                    resolver.query(uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) finalName = c.getString(0) ?: displayName
                     }
+                    val path = File(
+                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                        "$subFolder/$finalName"
+                    ).absolutePath
+                    return Published(path, uri.toString(), finalName, src.length())
                 }
-            }
-            if (bestUri != null) {
-                playlistUrl = URL(URL(playlistUrl), bestUri).toString()
-                playlistText = openConnection(playlistUrl, media).inputStream.bufferedReader().readText()
+            } catch (_: Exception) {
             }
         }
 
-        val baseUrl = URL(playlistUrl)
-        val segments = playlistText.lines()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() && !it.startsWith("#") }
-            .map { URL(baseUrl, it).toString() }
-
-        if (segments.isEmpty()) throw IllegalStateException("No HLS segments found")
-
-        var downloaded = 0L
-        var lastTickTime = System.currentTimeMillis()
-        var bytesSinceTick = 0L
-
-        FileOutputStream(outFile).use { output ->
-            val buf = ByteArray(32 * 1024)
-            segments.forEachIndexed { idx, segUrl ->
-                if (record.status == Status.FAILED) return
-                val segConn = openConnection(segUrl, media)
-                segConn.inputStream.use { input ->
-                    var read: Int
-                    while (input.read(buf).also { read = it } != -1) {
-                        output.write(buf, 0, read)
-                        downloaded += read
-                        bytesSinceTick += read
-                        record.downloadedBytes = downloaded
-
-                        val now = System.currentTimeMillis()
-                        if (now - lastTickTime >= 600L) {
-                            record.speedBytesPerSec = (bytesSinceTick * 1000L) / (now - lastTickTime).coerceAtLeast(1L)
-                            bytesSinceTick = 0L
-                            lastTickTime = now
-                        }
-                    }
-                }
-                record.progress = (((idx + 1) * 100) / segments.size).coerceIn(1, 99)
-            }
+        val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: context.filesDir, "ZeroBrowser")
+        dir.mkdirs()
+        val stem = displayName.substringBeforeLast('.')
+        val extension = displayName.substringAfterLast('.', "")
+        var target = File(dir, displayName)
+        var n = 1
+        while (target.exists()) {
+            target = File(dir, "$stem($n).$extension")
+            n++
         }
+        if (!src.renameTo(target)) {
+            src.copyTo(target, overwrite = true)
+            src.delete()
+        }
+        return Published(target.absolutePath, "", target.name, target.length())
     }
 
     private fun syncSystemDownloads() {
@@ -368,10 +448,15 @@ class DownloadManagerHelper(private val context: Context) {
 
     fun deleteRecord(id: String) {
         val removed = activeRecords.remove(id)
+        retryMedia.remove(id)
         if (removed != null) {
             removed.status = Status.FAILED
             try {
-                File(removed.localPath).delete()
+                if (removed.contentUri.isNotEmpty()) {
+                    context.contentResolver.delete(Uri.parse(removed.contentUri), null, null)
+                } else if (removed.localPath.isNotEmpty()) {
+                    File(removed.localPath).delete()
+                }
             } catch (_: Exception) {
             }
             persistRecords()
@@ -380,406 +465,450 @@ class DownloadManagerHelper(private val context: Context) {
 
     fun openFileExternally(record: DownloadRecord) {
         try {
-            val file = File(record.localPath)
-            if (!file.exists()) {
-                Toast.makeText(context, "File moved or deleted", Toast.LENGTH_SHORT).show()
+            val uri: Uri? = when {
+                record.contentUri.isNotEmpty() -> Uri.parse(record.contentUri)
+                record.systemDownloadId != -1L -> {
+                    val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                    dm.getUriForDownloadedFile(record.systemDownloadId)
+                }
+                else -> null
+            }
+            if (uri == null) {
+                Toast.makeText(context, "Saved in Downloads/${record.fileName}", Toast.LENGTH_LONG).show()
                 return
             }
-            val uri = FileProvider.getUriForFile(
-                context,
-                "${context.packageName}.fileprovider",
-                file
-            )
             val intent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, record.mimeType)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             context.startActivity(intent)
         } catch (_: Exception) {
-            Toast.makeText(context, "Saved in Downloads/${record.fileName}", Toast.LENGTH_LONG).show()
+            Toast.makeText(context, "No app can open this. It is in Downloads/${record.fileName}", Toast.LENGTH_LONG).show()
         }
     }
 
     // --- Unified Dual-Section Downloads Dialog with Custom Animations ---
     fun openDownloadsDialog(onPlayLocalVideo: (DownloadRecord) -> Unit) {
-        val theme = HyperTheme.from(context)
-        val ui = HyperUi(context, theme)
-        val dialog = Dialog(
-            context,
-            if (theme.dark) android.R.style.Theme_DeviceDefault_NoActionBar_Fullscreen
-            else android.R.style.Theme_DeviceDefault_Light_NoActionBar_Fullscreen
-        )
-        dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(theme.bg))
-
+        val dialog = Dialog(context, android.R.style.Theme_DeviceDefault_Light_NoActionBar_Fullscreen)
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(theme.bg)
-            setPadding(ui.dp(16), ui.dp(12), ui.dp(16), 0)
+            setBackgroundColor(Color.parseColor("#F2F4F7"))
+            setPadding(40, 36, 40, 36)
         }
-        root.setOnApplyWindowInsetsListener { v, insets ->
-            v.setPadding(ui.dp(16), ui.dp(12) + insets.systemWindowInsetTop, ui.dp(16), insets.systemWindowInsetBottom)
-            insets
-        }
-        val closeDownloads = { ui.animateOut(root) { dialog.dismiss() } }
 
         // Header
         val header = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, ui.dp(14))
+            setPadding(0, 0, 0, 24)
         }
         val backBtn = TextView(context).apply {
             text = "‹"
-            textSize = 26f
+            textSize = 24f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(theme.text)
+            setTextColor(Color.parseColor("#111111"))
             gravity = Gravity.CENTER
-            background = roundBg(theme.card, ui.dpf(22))
-            layoutParams = LinearLayout.LayoutParams(ui.dp(44), ui.dp(44))
-            hyperPress(0.88f)
-            setOnClickListener { closeDownloads() }
+            background = roundBg(Color.WHITE, 45f)
+            layoutParams = LinearLayout.LayoutParams(96, 96)
+            setOnClickListener { dialog.dismiss() }
         }
         val titleTv = TextView(context).apply {
             text = "Downloads"
-            textSize = 24f
+            textSize = 19f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(theme.text)
-            setPadding(ui.dp(14), 0, 0, 0)
+            setTextColor(Color.parseColor("#111111"))
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
+        val spacer = View(context).apply { layoutParams = LinearLayout.LayoutParams(96, 96) }
         header.addView(backBtn)
         header.addView(titleTv)
+        header.addView(spacer)
         root.addView(header)
 
-        // Segmented switcher with a sliding blue indicator
+        // Dual Segmented Switcher Pill
         var selectedTab = Category.VIDEO
-        val segmentLp = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        )
-        segmentLp.bottomMargin = ui.dp(14)
-        val segment = FrameLayout(context).apply {
-            background = roundBg(theme.card, ui.dpf(22))
-            setPadding(ui.dp(4), ui.dp(4), ui.dp(4), ui.dp(4))
-            layoutParams = segmentLp
+        val tabBar = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = roundBg(Color.WHITE, 36f)
+            setPadding(10, 10, 10, 10)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = 24 }
         }
-        val indicator = View(context).apply {
-            background = roundBg(theme.accent, ui.dpf(18))
-        }
-        segment.addView(indicator, FrameLayout.LayoutParams(0, ui.dp(40)))
 
-        fun makeLabel(label: String): TextView {
-            val tv = TextView(context)
-            tv.text = label
-            tv.textSize = 13.5f
-            tv.setTypeface(null, Typeface.BOLD)
-            tv.gravity = Gravity.CENTER
-            tv.layoutParams = LinearLayout.LayoutParams(0, ui.dp(40), 1f)
-            return tv
+        val videoTabBtn = TextView(context).apply {
+            text = "🎬 Videos & Streams"
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(0, 22, 0, 22)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val videoTabBtn = makeLabel("🎬 Videos & Streams")
-        val fileTabBtn = makeLabel("📦 Files & APKs")
-        val labels = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-        labels.addView(videoTabBtn)
-        labels.addView(fileTabBtn)
-        segment.addView(labels)
-        root.addView(segment)
-
-        var segHalf = 0
-        segment.addOnLayoutChangeListener { _, left, _, right, _, _, _, _, _ ->
-            val half = (right - left - segment.paddingLeft - segment.paddingRight) / 2
-            if (half > 0 && half != segHalf) {
-                segHalf = half
-                indicator.layoutParams = FrameLayout.LayoutParams(half, ui.dp(40))
-                indicator.translationX = if (selectedTab == Category.VIDEO) 0f else half.toFloat()
-            }
+        val fileTabBtn = TextView(context).apply {
+            text = "📦 Files & APKs"
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(0, 22, 0, 22)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
+        tabBar.addView(videoTabBtn)
+        tabBar.addView(fileTabBtn)
+        root.addView(tabBar)
 
         val scroll = ScrollView(context).apply {
-            isVerticalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
         }
         val listContainer = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, 0, 0, ui.dp(24))
         }
         scroll.addView(listContainer)
         root.addView(scroll)
 
         val runningAnimators = mutableListOf<ValueAnimator>()
-        val refs = HashMap<String, Pair<TextView, View>>()
-        var lastSignature = ""
 
         fun stopAllAnimators() {
             runningAnimators.forEach { it.cancel() }
             runningAnimators.clear()
         }
 
-        fun updateTabStyles(animate: Boolean) {
+        fun updateTabStyles() {
             val isVid = selectedTab == Category.VIDEO
-            videoTabBtn.setTextColor(if (isVid) Color.WHITE else theme.sub)
-            fileTabBtn.setTextColor(if (!isVid) Color.WHITE else theme.sub)
-            val target = if (isVid) 0f else segHalf.toFloat()
-            if (animate && segHalf > 0) {
-                indicator.animate()
-                    .translationX(target)
-                    .setDuration(280)
-                    .setInterpolator(OvershootInterpolator(0.9f))
-                    .start()
-            } else {
-                indicator.translationX = target
-            }
+            videoTabBtn.background = if (isVid) roundBg(Color.parseColor("#24C16B"), 28f) else null
+            videoTabBtn.setTextColor(if (isVid) Color.WHITE else Color.parseColor("#5C626D"))
+
+            fileTabBtn.background = if (!isVid) roundBg(Color.parseColor("#181C24"), 28f) else null
+            fileTabBtn.setTextColor(if (!isVid) Color.WHITE else Color.parseColor("#5C626D"))
         }
 
-        fun currentItems(): List<DownloadRecord> =
-            if (selectedTab == Category.VIDEO) getVideoRecords() else getFileRecords()
-
-        fun signatureOf(items: List<DownloadRecord>): String =
-            items.joinToString("|") { it.id + ":" + it.status.name }
-
-        fun statusTextOf(rec: DownloadRecord): String = when (rec.status) {
-            Status.DOWNLOADING -> {
-                val sizePart = formatBytes(rec.downloadedBytes) +
-                    if (rec.totalBytes > 0L) " / ${formatBytes(rec.totalBytes)}" else ""
-                val speedPart = if (rec.speedBytesPerSec > 0L) " • ${formatBytes(rec.speedBytesPerSec)}/s" else ""
-                val pctPart = if (rec.progress > 0) " (${rec.progress}%)" else ""
-                "$sizePart$speedPart$pctPart"
-            }
-            Status.COMPLETED -> "${formatBytes(File(rec.localPath).length().coerceAtLeast(rec.downloadedBytes))} • Saved"
-            Status.FAILED -> "Failed or cancelled"
-        }
-
-        fun renderList(animate: Boolean) {
+        fun renderList() {
             stopAllAnimators()
-            refs.clear()
             listContainer.removeAllViews()
-            val items = currentItems()
-            lastSignature = signatureOf(items)
+            val items = if (selectedTab == Category.VIDEO) getVideoRecords() else getFileRecords()
 
             if (items.isEmpty()) {
-                val empty = TextView(context)
-                empty.text = if (selectedTab == Category.VIDEO) {
-                    "No video downloads yet.\nTap the floating ⬇ Media pill while watching a video."
-                } else {
-                    "No files or APKs downloaded yet."
-                }
-                empty.textSize = 14f
-                empty.setTextColor(theme.sub)
-                empty.gravity = Gravity.CENTER
-                empty.setPadding(ui.dp(24), ui.dp(80), ui.dp(24), 0)
-                listContainer.addView(empty)
+                listContainer.addView(TextView(context).apply {
+                    text = if (selectedTab == Category.VIDEO) {
+                        "No video downloads yet.\nTap the floating ⬇ Media pill while watching a video."
+                    } else {
+                        "No files or APKs downloaded yet."
+                    }
+                    textSize = 14f
+                    setTextColor(Color.parseColor("#7A808A"))
+                    gravity = Gravity.CENTER
+                    setPadding(24, 140, 24, 0)
+                })
                 return
             }
 
-            items.forEachIndexed { idx, rec ->
-                val isVideo = rec.category == Category.VIDEO
-                val tint = if (isVideo) theme.green else theme.blue
+            items.forEach { rec ->
+                val card = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = roundBg(Color.WHITE, 34f)
+                    setPadding(32, 26, 28, 26)
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = 18 }
+                }
 
-                val card = LinearLayout(context)
-                card.orientation = LinearLayout.VERTICAL
-                card.background = roundBg(theme.card, ui.dpf(20))
-                card.setPadding(ui.dp(14), ui.dp(14), ui.dp(8), ui.dp(14))
-                val cardLp = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                )
-                cardLp.bottomMargin = ui.dp(10)
-                card.layoutParams = cardLp
+                val topRow = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
 
-                val topRow = LinearLayout(context)
-                topRow.orientation = LinearLayout.HORIZONTAL
-                topRow.gravity = Gravity.CENTER_VERTICAL
+                // Distinct Animated Leading Badge per Category
+                val badgeTv = TextView(context).apply {
+                    text = if (rec.category == Category.VIDEO) "⬇" else "📦"
+                    textSize = 16f
+                    setTypeface(null, Typeface.BOLD)
+                    gravity = Gravity.CENTER
+                    setTextColor(Color.WHITE)
+                    background = roundBg(
+                        if (rec.category == Category.VIDEO) Color.parseColor("#24C16B")
+                        else Color.parseColor("#181C24"),
+                        26f
+                    )
+                    layoutParams = LinearLayout.LayoutParams(82, 82).apply { rightMargin = 22 }
+                }
 
-                val badgeTv = TextView(context)
-                badgeTv.text = if (isVideo) "🎬" else "📦"
-                badgeTv.textSize = 18f
-                badgeTv.gravity = Gravity.CENTER
-                badgeTv.background = roundBg((tint and 0x00FFFFFF) or 0x2E000000, ui.dpf(13))
-                val badgeLp = LinearLayout.LayoutParams(ui.dp(42), ui.dp(42))
-                badgeLp.marginEnd = ui.dp(12)
-                badgeTv.layoutParams = badgeLp
-
-                val infoCol = LinearLayout(context)
-                infoCol.orientation = LinearLayout.VERTICAL
-                infoCol.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-
-                val nameTv = TextView(context)
-                nameTv.text = rec.fileName
-                nameTv.textSize = 15f
-                nameTv.maxLines = 1
-                nameTv.ellipsize = android.text.TextUtils.TruncateAt.END
-                nameTv.setTypeface(null, Typeface.BOLD)
-                nameTv.setTextColor(theme.text)
-
-                val subTv = TextView(context)
-                subTv.text = statusTextOf(rec)
-                subTv.textSize = 12f
-                subTv.maxLines = 1
-                subTv.setTypeface(null, if (rec.status == Status.DOWNLOADING) Typeface.BOLD else Typeface.NORMAL)
-                subTv.setTextColor(
-                    when (rec.status) {
-                        Status.DOWNLOADING -> tint
-                        Status.COMPLETED -> theme.sub
-                        Status.FAILED -> theme.danger
+                if (rec.status == Status.DOWNLOADING) {
+                    if (rec.category == Category.VIDEO) {
+                        // Video Animation 1: Vertical bouncing stream arrow + emerald pulse
+                        val bounce = ObjectAnimator.ofFloat(badgeTv, "translationY", -6f, 6f).apply {
+                            duration = 550L
+                            repeatMode = ValueAnimator.REVERSE
+                            repeatCount = ValueAnimator.INFINITE
+                            interpolator = AccelerateDecelerateInterpolator()
+                            start()
+                        }
+                        runningAnimators.add(bounce)
+                    } else {
+                        // File/APK Animation 1: Smooth rotating package pulse
+                        val spin = ObjectAnimator.ofFloat(badgeTv, "rotation", -12f, 12f).apply {
+                            duration = 480L
+                            repeatMode = ValueAnimator.REVERSE
+                            repeatCount = ValueAnimator.INFINITE
+                            interpolator = AccelerateDecelerateInterpolator()
+                            start()
+                        }
+                        runningAnimators.add(spin)
                     }
-                )
-                subTv.setPadding(0, ui.dp(3), 0, 0)
+                }
+
+                val infoCol = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                }
+
+                val nameTv = TextView(context).apply {
+                    text = rec.fileName
+                    textSize = 15f
+                    maxLines = 1
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(Color.parseColor("#141414"))
+                }
+
+                val statusText = when (rec.status) {
+                    Status.DOWNLOADING -> {
+                        if (rec.phase == "Converting to MP4" || rec.phase == "Saving" || rec.phase == "Reading playlist") {
+                            rec.phase + "…"
+                        } else {
+                            val estimate = if (rec.sourceUrl.lowercase().contains("m3u8")) "~" else ""
+                            val sizePart = formatBytes(rec.downloadedBytes) +
+                                if (rec.totalBytes > 0L) " / $estimate${formatBytes(rec.totalBytes)}" else ""
+                            val speedPart = if (rec.speedBytesPerSec > 0L) " • ${formatBytes(rec.speedBytesPerSec)}/s" else ""
+                            val pctPart = if (rec.progress > 0) " (${rec.progress}%)" else ""
+                            "$sizePart$speedPart$pctPart"
+                        }
+                    }
+                    Status.COMPLETED -> {
+                        val size = formatBytes(File(rec.localPath).length().coerceAtLeast(rec.downloadedBytes))
+                        val adNote = if (rec.adSkipped > 0) " • ${rec.adSkipped} ad parts skipped" else ""
+                        "$size • Saved$adNote"
+                    }
+                    Status.FAILED -> {
+                        if (rec.error.isNotBlank()) "Failed: ${rec.error.take(80)}" else "Failed or cancelled"
+                    }
+                }
+
+                val subTv = TextView(context).apply {
+                    text = statusText
+                    textSize = 12f
+                    setTypeface(null, if (rec.status == Status.DOWNLOADING) Typeface.BOLD else Typeface.NORMAL)
+                    setTextColor(
+                        when (rec.status) {
+                            Status.DOWNLOADING -> Color.parseColor("#24C16B")
+                            Status.COMPLETED -> Color.parseColor("#6E737D")
+                            Status.FAILED -> Color.parseColor("#E53935")
+                        }
+                    )
+                    setPadding(0, 6, 0, 0)
+                }
 
                 infoCol.addView(nameTv)
                 infoCol.addView(subTv)
                 topRow.addView(badgeTv)
                 topRow.addView(infoCol)
 
+                // Action Pill
                 if (rec.status == Status.COMPLETED) {
                     val isApk = rec.fileName.endsWith(".apk", ignoreCase = true)
-                    val actionBtn = TextView(context)
-                    actionBtn.text = when {
-                        isVideo -> "▶ Play"
-                        isApk -> "Install"
-                        else -> "Open"
-                    }
-                    actionBtn.textSize = 13f
-                    actionBtn.setTypeface(null, Typeface.BOLD)
-                    actionBtn.setTextColor(Color.WHITE)
-                    actionBtn.background = roundBg(tint, ui.dpf(16))
-                    actionBtn.setPadding(ui.dp(14), ui.dp(8), ui.dp(14), ui.dp(8))
-                    actionBtn.hyperPress(0.9f)
-                    actionBtn.setOnClickListener {
-                        if (isVideo) {
-                            dialog.dismiss()
-                            onPlayLocalVideo(rec)
-                        } else {
-                            openFileExternally(rec)
+                    val actionBtn = TextView(context).apply {
+                        text = when {
+                            rec.category == Category.VIDEO -> "▶ Play"
+                            isApk -> "Install"
+                            else -> "Open"
+                        }
+                        textSize = 13f
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(Color.WHITE)
+                        background = roundBg(
+                            if (rec.category == Category.VIDEO) Color.parseColor("#24C16B")
+                            else Color.parseColor("#181C24"),
+                            24f
+                        )
+                        setPadding(26, 14, 26, 14)
+                        setOnClickListener {
+                            if (rec.category == Category.VIDEO) {
+                                dialog.dismiss()
+                                onPlayLocalVideo(rec)
+                            } else {
+                                openFileExternally(rec)
+                            }
                         }
                     }
                     topRow.addView(actionBtn)
                 }
 
-                val delBtn = TextView(context)
-                delBtn.text = "✕"
-                delBtn.textSize = 15f
-                delBtn.setTextColor(theme.sub)
-                delBtn.gravity = Gravity.CENTER
-                delBtn.layoutParams = LinearLayout.LayoutParams(ui.dp(40), ui.dp(40))
-                delBtn.setOnClickListener {
-                    card.animate()
-                        .alpha(0f)
-                        .translationX(ui.dp(80).toFloat())
-                        .setDuration(180)
-                        .withEndAction {
-                            deleteRecord(rec.id)
-                            renderList(false)
+                if (rec.status == Status.FAILED && retryMedia.containsKey(rec.id)) {
+                    val retryBtn = TextView(context).apply {
+                        text = "↻ Retry"
+                        textSize = 13f
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(Color.WHITE)
+                        background = roundBg(Color.parseColor("#2563EB"), 24f)
+                        setPadding(26, 14, 26, 14)
+                        setOnClickListener {
+                            retryDownload(rec.id)
+                            renderList()
                         }
-                        .start()
+                    }
+                    topRow.addView(retryBtn)
+                }
+
+                val delBtn = TextView(context).apply {
+                    text = "✕"
+                    textSize = 15f
+                    setTextColor(Color.parseColor("#8E9299"))
+                    setPadding(20, 12, 6, 12)
+                    setOnClickListener {
+                        deleteRecord(rec.id)
+                        renderList()
+                    }
                 }
                 topRow.addView(delBtn)
                 card.addView(topRow)
 
+                // Distinct Animated Progress Bar while Downloading
                 if (rec.status == Status.DOWNLOADING) {
-                    val track = FrameLayout(context)
-                    track.background = roundBg(theme.divider, ui.dpf(3))
-                    val trackLp = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        ui.dp(6)
-                    )
-                    trackLp.topMargin = ui.dp(12)
-                    trackLp.rightMargin = ui.dp(6)
-                    track.layoutParams = trackLp
+                    val track = FrameLayout(context).apply {
+                        background = roundBg(Color.parseColor("#EAECEF"), 12f)
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            14
+                        ).apply { topMargin = 18 }
+                    }
 
-                    val fill = View(context)
-                    fill.background = roundBg(tint, ui.dpf(3))
-                    fill.layoutParams = FrameLayout.LayoutParams(
-                        FrameLayout.LayoutParams.MATCH_PARENT,
-                        FrameLayout.LayoutParams.MATCH_PARENT
-                    )
-                    fill.pivotX = 0f
-                    fill.scaleX = rec.progress.coerceIn(3, 100) / 100f
-                    track.addView(fill)
+                    val fillBar = View(context).apply {
+                        background = roundBg(
+                            if (rec.category == Category.VIDEO) Color.parseColor("#24C16B")
+                            else Color.parseColor("#2563EB"),
+                            12f
+                        )
+                        val pct = rec.progress.coerceIn(12, 100) / 100f
+                        layoutParams = FrameLayout.LayoutParams(
+                            (context.resources.displayMetrics.widthPixels * 0.72f * pct).toInt(),
+                            FrameLayout.LayoutParams.MATCH_PARENT
+                        )
+                    }
+                    track.addView(fillBar)
+
+                    if (rec.category == Category.VIDEO) {
+                        // Video Animation 2: Pulsing emerald wave glow across the progress bar
+                        val shimmer = ObjectAnimator.ofFloat(fillBar, "alpha", 0.55f, 1.0f).apply {
+                            duration = 650L
+                            repeatMode = ValueAnimator.REVERSE
+                            repeatCount = ValueAnimator.INFINITE
+                            start()
+                        }
+                        runningAnimators.add(shimmer)
+                    } else {
+                        // File/APK Animation 2: Sliding scanner pulse across the track
+                        val slide = ObjectAnimator.ofFloat(fillBar, "translationX", 0f, 36f).apply {
+                            duration = 700L
+                            repeatMode = ValueAnimator.REVERSE
+                            repeatCount = ValueAnimator.INFINITE
+                            interpolator = LinearInterpolator()
+                            start()
+                        }
+                        runningAnimators.add(slide)
+                    }
                     card.addView(track)
 
-                    val pulse = ObjectAnimator.ofFloat(fill, "alpha", 0.55f, 1.0f)
-                    pulse.duration = 700L
-                    pulse.repeatMode = ValueAnimator.REVERSE
-                    pulse.repeatCount = ValueAnimator.INFINITE
-                    pulse.start()
-                    runningAnimators.add(pulse)
-
-                    refs[rec.id] = Pair(subTv, fill)
+                    if (rec.partsTotal > 1 && rec.phase == "Downloading") {
+                        card.addView(buildPartsMap(rec))
+                    }
                 }
 
                 listContainer.addView(card)
-
-                if (animate && idx < 8) {
-                    card.alpha = 0f
-                    card.translationY = ui.dp(24).toFloat()
-                    card.animate()
-                        .alpha(1f)
-                        .translationY(0f)
-                        .setStartDelay(idx * 45L)
-                        .setDuration(340)
-                        .setInterpolator(DecelerateInterpolator(2.2f))
-                        .start()
-                }
             }
         }
 
-        // Live refresh: only updates the numbers and bars, so the list never jumps
+        // Live refresh loop while dialog is open
         val refresher = object : Runnable {
             override fun run() {
                 if (!dialog.isShowing) return
                 if (activeCount() > 0) {
-                    val items = currentItems()
-                    if (signatureOf(items) != lastSignature) {
-                        renderList(false)
-                    } else {
-                        for (rec in items) {
-                            val pair = refs[rec.id] ?: continue
-                            pair.first.text = statusTextOf(rec)
-                            pair.second.animate()
-                                .scaleX(rec.progress.coerceIn(3, 100) / 100f)
-                                .setDuration(900)
-                                .setInterpolator(DecelerateInterpolator())
-                                .start()
-                        }
-                    }
+                    renderList()
                 }
                 mainHandler.postDelayed(this, 1000L)
             }
         }
 
         videoTabBtn.setOnClickListener {
-            if (selectedTab != Category.VIDEO) {
-                selectedTab = Category.VIDEO
-                updateTabStyles(true)
-                renderList(true)
-            }
+            selectedTab = Category.VIDEO
+            updateTabStyles()
+            renderList()
         }
         fileTabBtn.setOnClickListener {
-            if (selectedTab != Category.FILE) {
-                selectedTab = Category.FILE
-                updateTabStyles(true)
-                renderList(true)
-            }
+            selectedTab = Category.FILE
+            updateTabStyles()
+            renderList()
         }
 
         dialog.setOnDismissListener {
             stopAllAnimators()
             mainHandler.removeCallbacks(refresher)
         }
-        dialog.setOnKeyListener { _, keyCode, event ->
-            if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
-                closeDownloads()
-                true
-            } else {
-                false
-            }
-        }
 
-        updateTabStyles(false)
-        renderList(false)
+        updateTabStyles()
+        renderList()
         mainHandler.postDelayed(refresher, 1000L)
         dialog.setContentView(root)
         dialog.show()
-        ui.animateIn(root, root)
+    }
+
+    /** Small grid of squares: green = part finished, blue = being fetched, grey = waiting. */
+    private fun buildPartsMap(rec: DownloadRecord): View {
+        val total = rec.partsTotal.coerceAtLeast(1)
+        val cells = total.coerceAtMost(72)
+        val doneCells = ((rec.partsDone.toLong() * cells) / total).toInt()
+        val d = context.resources.displayMetrics.density
+        val size = (7 * d).toInt()
+        val gap = (3 * d).toInt()
+        val perRow = 24
+
+        val wrap = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = (14 * d).toInt() }
+        }
+
+        var row: LinearLayout? = null
+        for (i in 0 until cells) {
+            if (i % perRow == 0) {
+                row = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = gap }
+                }
+                wrap.addView(row)
+            }
+            val color = when {
+                i < doneCells -> "#24C16B"
+                i == doneCells || i == doneCells + 1 -> "#2563EB"
+                else -> "#E3E6EA"
+            }
+            row?.addView(View(context).apply {
+                background = roundBg(Color.parseColor(color), 2f * d)
+                layoutParams = LinearLayout.LayoutParams(size, size).apply { rightMargin = gap }
+            })
+        }
+
+        wrap.addView(TextView(context).apply {
+            text = "${rec.partsDone} of ${rec.partsTotal} parts • joined into one video at the end"
+            textSize = 11f
+            setTextColor(Color.parseColor("#7A808A"))
+            setPadding(0, (4 * d).toInt(), 0, 0)
+        })
+        return wrap
     }
 
     private fun formatBytes(bytes: Long): String {
@@ -809,6 +938,9 @@ class DownloadManagerHelper(private val context: Context) {
                     put("totalBytes", r.totalBytes)
                     put("systemDownloadId", r.systemDownloadId)
                     put("createdAt", r.createdAt)
+                    put("contentUri", r.contentUri)
+                    put("error", r.error)
+                    put("adSkipped", r.adSkipped)
                 })
             }
             prefs.edit().putString("downloads_json", arr.toString()).apply()
@@ -835,7 +967,10 @@ class DownloadManagerHelper(private val context: Context) {
                     downloadedBytes = o.optLong("downloadedBytes", 0L),
                     totalBytes = o.optLong("totalBytes", -1L),
                     systemDownloadId = o.optLong("systemDownloadId", -1L),
-                    createdAt = o.optLong("createdAt", System.currentTimeMillis())
+                    createdAt = o.optLong("createdAt", System.currentTimeMillis()),
+                    contentUri = o.optString("contentUri", ""),
+                    error = o.optString("error", ""),
+                    adSkipped = o.optInt("adSkipped", 0)
                 )
             }
         } catch (_: Exception) {

@@ -5,6 +5,7 @@ import android.app.Activity
 import android.app.Dialog
 import android.content.Context
 import android.content.pm.ActivityInfo
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -16,9 +17,15 @@ import android.view.*
 import android.view.animation.DecelerateInterpolator
 import android.widget.*
 import androidx.annotation.OptIn
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.TrackGroup
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
@@ -54,6 +61,14 @@ class BuiltInVideoPlayerDialog(
     private var aspectMode = 0 // 0 = Fit, 1 = Fill (Crop), 2 = Stretch
     private var videoWidth = 16
     private var videoHeight = 9
+
+    private class QualityOption(val height: Int, val group: TrackGroup, val index: Int)
+
+    private var qualityOptions: List<QualityOption> = emptyList()
+    private var selectedQualityHeight = 0 // 0 = Auto
+
+    private fun speedLabel(s: Float): String =
+        if (s % 1f == 0f) "${s.toInt()}×" else "$s×"
 
     @SuppressLint("ClickableViewAccessibility")
     fun show() {
@@ -154,7 +169,7 @@ class BuiltInVideoPlayerDialog(
         }
 
         val speedPill = TextView(activity).apply {
-            text = "1.0×"
+            text = "1×"
             textSize = 13f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#24C16B"))
@@ -294,10 +309,40 @@ class BuiltInVideoPlayerDialog(
             root.postDelayed({ applyAspectRatio() }, 250L)
         }
 
+        lateinit var qualityBtn: TextView
+        qualityBtn = miniToolBtn("Auto") {
+            val exoPlayer = player
+            if (exoPlayer != null && qualityOptions.isNotEmpty()) {
+                val menu = PopupMenu(activity, qualityBtn)
+                menu.menu.add(0, 0, 0, if (selectedQualityHeight == 0) "Auto  ✓" else "Auto")
+                qualityOptions.forEachIndexed { i, q ->
+                    val label = "${q.height}p" + if (selectedQualityHeight == q.height) "  ✓" else ""
+                    menu.menu.add(0, i + 1, i + 1, label)
+                }
+                menu.setOnMenuItemClickListener { item ->
+                    val params = exoPlayer.trackSelectionParameters.buildUpon()
+                    if (item.itemId == 0) {
+                        selectedQualityHeight = 0
+                        params.clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+                        qualityBtn.text = "Auto"
+                    } else {
+                        val q = qualityOptions[item.itemId - 1]
+                        selectedQualityHeight = q.height
+                        params.setOverrideForType(TrackSelectionOverride(q.group, q.index))
+                        qualityBtn.text = "${q.height}p"
+                    }
+                    exoPlayer.trackSelectionParameters = params.build()
+                    true
+                }
+                menu.show()
+            }
+        }.apply { visibility = View.GONE }
+
         bottomActionRow.addView(timeTv)
         bottomActionRow.addView(aspectBtn)
         bottomActionRow.addView(bgAudioBtn)
         bottomActionRow.addView(rotateBtn)
+        bottomActionRow.addView(qualityBtn)
 
         if (!isLocalFile && onDownloadRequested != null) {
             val dlBtn = miniToolBtn("⬇") {
@@ -336,11 +381,18 @@ class BuiltInVideoPlayerDialog(
         }
 
         speedPill.setOnClickListener {
-            val speeds = listOf(1.0f, 1.25f, 1.5f, 2.0f)
-            val nextIdx = (speeds.indexOf(baseSpeed) + 1) % speeds.size
-            baseSpeed = speeds[nextIdx]
-            speedPill.text = "${baseSpeed}×"
-            player?.playbackParameters = PlaybackParameters(baseSpeed)
+            val speeds = floatArrayOf(0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f, 2.5f, 3.0f)
+            val menu = PopupMenu(activity, speedPill)
+            speeds.forEachIndexed { i, sp ->
+                menu.menu.add(0, i, i, speedLabel(sp) + if (sp == baseSpeed) "  ✓" else "")
+            }
+            menu.setOnMenuItemClickListener { item ->
+                baseSpeed = speeds[item.itemId]
+                speedPill.text = speedLabel(baseSpeed)
+                player?.playbackParameters = PlaybackParameters(baseSpeed)
+                true
+            }
+            menu.show()
         }
 
         var downX = 0f
@@ -348,6 +400,35 @@ class BuiltInVideoPlayerDialog(
         var startVolume = 0
         var startBrightness = 0.5f
         var verticalGestureMode = 0
+        var horizontalSeeking = false
+        var seekStartPos = 0L
+        var seekTargetPos = 0L
+        var scaleAccum = 1f
+
+        val scaleDetector = ScaleGestureDetector(activity, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                scaleAccum = 1f
+                return true
+            }
+
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                scaleAccum *= detector.scaleFactor
+                return true
+            }
+
+            override fun onScaleEnd(detector: ScaleGestureDetector) {
+                if (scaleAccum > 1.1f) {
+                    aspectMode = 1
+                } else if (scaleAccum < 0.9f) {
+                    aspectMode = 0
+                } else {
+                    return
+                }
+                val labels = listOf("Fit", "Fill", "Stretch")
+                aspectBtn.text = labels[aspectMode]
+                applyAspectRatio()
+            }
+        })
 
         val gestureDetector = GestureDetector(activity, object : GestureDetector.SimpleOnGestureListener() {
             override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
@@ -388,13 +469,16 @@ class BuiltInVideoPlayerDialog(
 
         root.setOnTouchListener { _, event ->
             gestureDetector.onTouchEvent(event)
+            scaleDetector.onTouchEvent(event)
             if (isScreenLocked) return@setOnTouchListener true
+            if (scaleDetector.isInProgress) return@setOnTouchListener true
 
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downX = event.x
                     downY = event.y
                     verticalGestureMode = 0
+                    horizontalSeeking = false
                     startVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
                     startBrightness = dialog.window?.attributes?.screenBrightness?.takeIf { it >= 0f } ?: 0.5f
                 }
@@ -402,7 +486,26 @@ class BuiltInVideoPlayerDialog(
                     if (!isLongPressSpeedActive) {
                         val dx = event.x - downX
                         val dy = downY - event.y
-                        if (verticalGestureMode == 0 && abs(dy) > 42f && abs(dy) > abs(dx) * 1.4f) {
+                        if (!horizontalSeeking && verticalGestureMode == 0 && abs(dx) > 42f && abs(dx) > abs(dy) * 1.4f) {
+                            val p = player
+                            if (p != null && p.duration > 0L) {
+                                horizontalSeeking = true
+                                seekStartPos = p.currentPosition
+                            }
+                        }
+                        if (horizontalSeeking) {
+                            val p = player
+                            if (p != null) {
+                                val dur = p.duration.coerceAtLeast(1L)
+                                seekTargetPos = (seekStartPos + (dx / root.width.coerceAtLeast(1)) * 90_000f)
+                                    .toLong().coerceIn(0L, dur)
+                                val diffSec = (seekTargetPos - seekStartPos) / 1000L
+                                val sign = if (diffSec >= 0L) "+" else "-"
+                                gesturePill.text = "${formatTime(seekTargetPos)}  ($sign${abs(diffSec)}s)"
+                                gesturePill.visibility = View.VISIBLE
+                            }
+                        }
+                        if (!horizontalSeeking && verticalGestureMode == 0 && abs(dy) > 42f && abs(dy) > abs(dx) * 1.4f) {
                             verticalGestureMode = if (downX < root.width / 2f) 1 else 2
                         }
                         if (verticalGestureMode == 1) {
@@ -425,6 +528,11 @@ class BuiltInVideoPlayerDialog(
                     }
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (horizontalSeeking) {
+                        horizontalSeeking = false
+                        if (event.actionMasked == MotionEvent.ACTION_UP) player?.seekTo(seekTargetPos)
+                        mainHandler.postDelayed({ gesturePill.visibility = View.GONE }, 500L)
+                    }
                     if (isLongPressSpeedActive) {
                         isLongPressSpeedActive = false
                         player?.playbackParameters = PlaybackParameters(baseSpeed)
@@ -437,6 +545,26 @@ class BuiltInVideoPlayerDialog(
             }
             true
         }
+
+        val spinner = ProgressBar(activity).apply {
+            isIndeterminate = true
+            indeterminateTintList = ColorStateList.valueOf(Color.WHITE)
+            visibility = View.GONE
+        }
+        root.addView(spinner, FrameLayout.LayoutParams(120, 120, Gravity.CENTER))
+
+        val errorTv = TextView(activity).apply {
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(48, 32, 48, 32)
+            background = glassPillBg(Color.parseColor("#CC181C24"), Color.parseColor("#E53935"), 36f, 3)
+            visibility = View.GONE
+        }
+        root.addView(
+            errorTv,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER)
+        )
 
         // --- Build ExoPlayer with Referer, Origin, Cookie & User-Agent ---
         val okClient = OkHttpClient.Builder()
@@ -462,16 +590,62 @@ class BuiltInVideoPlayerDialog(
             .build()
 
         player = exo
+        exo.setAudioAttributes(AudioAttributes.DEFAULT, true)
+        exo.setHandleAudioBecomingNoisy(true)
         exo.setVideoSurfaceView(surfaceView)
 
-        val uri = if (isLocalFile) Uri.fromFile(File(streamUrl)) else Uri.parse(streamUrl)
+        val uri = when {
+            streamUrl.startsWith("content://") -> Uri.parse(streamUrl)
+            isLocalFile -> Uri.fromFile(File(streamUrl))
+            else -> Uri.parse(streamUrl)
+        }
         exo.setMediaItem(MediaItem.fromUri(uri))
         exo.prepare()
         exo.playWhenReady = true
 
+        errorTv.setOnClickListener {
+            errorTv.visibility = View.GONE
+            exo.prepare()
+            exo.play()
+        }
+
         exo.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 playPauseBtn.text = if (isPlaying) "❚❚" else "▶"
+            }
+
+            override fun onPlaybackStateChanged(state: Int) {
+                val buffering = state == Player.STATE_BUFFERING
+                spinner.visibility = if (buffering) View.VISIBLE else View.GONE
+                playPauseBtn.visibility = if (buffering) View.INVISIBLE else View.VISIBLE
+                if (state == Player.STATE_READY) errorTv.visibility = View.GONE
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                spinner.visibility = View.GONE
+                playPauseBtn.visibility = View.VISIBLE
+                errorTv.text = "Can't play this video\n(${error.errorCodeName})\n\nTap to try again"
+                errorTv.visibility = View.VISIBLE
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                val best = HashMap<Int, QualityOption>()
+                val bitrates = HashMap<Int, Int>()
+                for (g in tracks.groups) {
+                    if (g.type != C.TRACK_TYPE_VIDEO) continue
+                    for (i in 0 until g.length) {
+                        if (!g.isTrackSupported(i)) continue
+                        val f = g.getTrackFormat(i)
+                        if (f.height <= 0) continue
+                        val old = bitrates[f.height]
+                        if (old == null || f.bitrate > old) {
+                            bitrates[f.height] = f.bitrate
+                            best[f.height] = QualityOption(f.height, g.mediaTrackGroup, i)
+                        }
+                    }
+                }
+                qualityOptions = best.values.sortedByDescending { it.height }
+                qualityBtn.visibility = if (qualityOptions.size >= 2) View.VISIBLE else View.GONE
             }
 
             override fun onVideoSizeChanged(videoSize: VideoSize) {

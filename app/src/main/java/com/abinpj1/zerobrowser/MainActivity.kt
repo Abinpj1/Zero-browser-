@@ -26,6 +26,8 @@ import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
@@ -127,39 +129,122 @@ class MainActivity : AppCompatActivity() {
         (function() {
             if (window.__zeroMediaHooked) return;
             window.__zeroMediaHooked = true;
-            const checkAndReport = (u) => {
+            var reported = {};
+
+            function absUrl(u) {
                 try {
-                    if (!u || typeof u !== 'string') return;
-                    const abs = new URL(u, location.href).href;
-                    if (!abs.startsWith('http')) return;
-                    const l = abs.toLowerCase();
-                    if (l.includes('googlevideo.com') || l.includes('youtube.com')) return;
-                    if (l.includes('.m3u8') || l.includes('.mp4') || l.includes('.mpd') ||
-                        l.includes('/manifest') || l.includes('/master') || l.includes('/playlist')) {
-                        if (window.ZeroHome && window.ZeroHome.reportMedia) {
-                            window.ZeroHome.reportMedia(abs, location.href);
-                        }
+                    if (!u || typeof u !== 'string') return '';
+                    var a = new URL(u, location.href).href;
+                    return a.indexOf('http') === 0 ? a : '';
+                } catch (e) { return ''; }
+            }
+            function skip(l) {
+                return l.indexOf('googlevideo.com') >= 0 || l.indexOf('youtube.com') >= 0;
+            }
+            function send(abs, kind) {
+                try {
+                    if (!abs || reported[abs]) return;
+                    if (skip(abs.toLowerCase())) return;
+                    reported[abs] = 1;
+                    if (window.ZeroHome && window.ZeroHome.reportMediaTyped) {
+                        window.ZeroHome.reportMediaTyped(abs, location.href, kind || '');
+                    } else if (window.ZeroHome && window.ZeroHome.reportMedia) {
+                        window.ZeroHome.reportMedia(abs, location.href);
                     }
                 } catch (e) {}
-            };
-            const origFetch = window.fetch;
+            }
+            function kindFromUrl(l) {
+                if (l.indexOf('m3u8') >= 0) return 'HLS';
+                if (l.indexOf('.mpd') >= 0) return 'DASH';
+                if (l.indexOf('.mkv') >= 0) return 'MKV';
+                if (l.indexOf('.webm') >= 0) return 'WEBM';
+                return 'MP4';
+            }
+            function kindFromType(ct) {
+                ct = (ct || '').toLowerCase();
+                if (ct.indexOf('mpegurl') >= 0) return 'HLS';
+                if (ct.indexOf('dash+xml') >= 0) return 'DASH';
+                if (ct.indexOf('video/webm') >= 0) return 'WEBM';
+                if (ct.indexOf('matroska') >= 0) return 'MKV';
+                if (ct.indexOf('video/') >= 0) return 'MP4';
+                return '';
+            }
+            function checkUrl(u) {
+                var abs = absUrl(u);
+                if (!abs) return;
+                var l = abs.toLowerCase();
+                if (l.indexOf('.m3u8') >= 0 || l.indexOf('m3u8') >= 0 || l.indexOf('.mp4') >= 0 ||
+                    l.indexOf('.mpd') >= 0 || l.indexOf('/manifest') >= 0 ||
+                    l.indexOf('/master') >= 0 || l.indexOf('/playlist') >= 0) {
+                    send(abs, kindFromUrl(l));
+                }
+            }
+            function checkType(u, ct) {
+                var k = kindFromType(ct);
+                if (!k) return;
+                var abs = absUrl(u);
+                if (abs) send(abs, k);
+            }
+            function checkVideoElement(v) {
+                try {
+                    var src = v.currentSrc || v.src || '';
+                    if (src.indexOf('http') === 0) {
+                        send(src, kindFromUrl(src.toLowerCase()));
+                    }
+                    var sources = v.querySelectorAll ? v.querySelectorAll('source') : [];
+                    for (var i = 0; i < sources.length; i++) {
+                        var ss = sources[i].src || '';
+                        if (ss.indexOf('http') === 0) send(ss, kindFromUrl(ss.toLowerCase()));
+                    }
+                } catch (e) {}
+            }
+
+            var origFetch = window.fetch;
             if (origFetch) {
-                window.fetch = function(input, init) {
-                    checkAndReport(typeof input === 'string' ? input : (input && input.url));
-                    return origFetch.apply(this, arguments);
+                window.fetch = function(input) {
+                    var url = (typeof input === 'string') ? input : (input && input.url);
+                    checkUrl(url);
+                    var p = origFetch.apply(this, arguments);
+                    try {
+                        p.then(function(res) {
+                            try {
+                                var ct = res && res.headers && res.headers.get ? res.headers.get('content-type') : '';
+                                checkType((res && res.url) || url, ct);
+                            } catch (e) {}
+                        }).catch(function() {});
+                    } catch (e) {}
+                    return p;
                 };
             }
-            const origOpen = XMLHttpRequest.prototype.open;
+
+            var origOpen = XMLHttpRequest.prototype.open;
             XMLHttpRequest.prototype.open = function(method, url) {
-                checkAndReport(url);
+                var self = this;
+                try {
+                    checkUrl(url);
+                    this.addEventListener('readystatechange', function() {
+                        if (self.readyState === 2) {
+                            try {
+                                checkType(self.responseURL || url, self.getResponseHeader('content-type'));
+                            } catch (e) {}
+                        }
+                    });
+                } catch (e) {}
                 return origOpen.apply(this, arguments);
             };
-            setInterval(() => {
-                document.querySelectorAll('video, source').forEach(el => {
-                    if (el.currentSrc) checkAndReport(el.currentSrc);
-                    if (el.src) checkAndReport(el.src);
-                });
-            }, 2000);
+
+            function scan() {
+                try {
+                    var vids = document.querySelectorAll('video');
+                    for (var i = 0; i < vids.length; i++) checkVideoElement(vids[i]);
+                } catch (e) {}
+            }
+            ['loadstart', 'loadedmetadata', 'play', 'playing'].forEach(function(evt) {
+                document.addEventListener(evt, function(e) {
+                    if (e && e.target && e.target.tagName === 'VIDEO') checkVideoElement(e.target);
+                }, true);
+            });
+            setInterval(scan, 1500);
         })();
     """.trimIndent()
 
@@ -851,7 +936,7 @@ class MainActivity : AppCompatActivity() {
                     BuiltInVideoPlayerDialog(
                         activity = this@MainActivity,
                         title = media.title,
-                        streamUrl = media.url,
+                        streamUrl = media.masterUrl.ifEmpty { media.url },
                         referer = media.referer,
                         origin = media.origin,
                         cookie = media.cookie,
@@ -900,7 +985,7 @@ class MainActivity : AppCompatActivity() {
             BuiltInVideoPlayerDialog(
                 activity = this,
                 title = localVideoRecord.title,
-                streamUrl = localVideoRecord.localPath,
+                streamUrl = localVideoRecord.playTarget,
                 isLocalFile = true
             ).show()
         }
@@ -985,13 +1070,19 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun reportMedia(mediaUrl: String, frameUrl: String) {
+            reportMediaTyped(mediaUrl, frameUrl, "")
+        }
+
+        @JavascriptInterface
+        fun reportMediaTyped(mediaUrl: String, frameUrl: String, kind: String) {
             val tabSnapshot = tabs.find { it.id == ownerTabId }
             videoSniffer.reportFromJs(
                 tabId = ownerTabId,
                 pageTitle = tabSnapshot?.title ?: "Stream",
                 frameUrl = frameUrl,
                 rawMediaUrl = mediaUrl,
-                defaultUserAgent = defaultUa
+                defaultUserAgent = defaultUa,
+                kindHint = kind
             ) {
                 runOnUiThread {
                     if (currentTab()?.id == ownerTabId) {
@@ -1048,6 +1139,13 @@ class MainActivity : AppCompatActivity() {
         val wv = WebView(this).apply {
             val defaultUa = settings.userAgentString
             addJavascriptInterface(ZeroHomeBridge(tabId, defaultUa), "ZeroHome")
+            try {
+                if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                    // Runs in every frame (also embedded players) before the page's own scripts
+                    WebViewCompat.addDocumentStartJavaScript(this, mediaSnifferHookJs, setOf("*"))
+                }
+            } catch (_: Exception) {
+            }
 
             setDownloadListener { dlUrl, userAgent, contentDisposition, mimeType, _ ->
                 val cookie = try {
