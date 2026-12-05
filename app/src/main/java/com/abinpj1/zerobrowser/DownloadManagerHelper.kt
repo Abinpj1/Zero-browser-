@@ -326,7 +326,7 @@ class DownloadManagerHelper(private val context: Context) {
         if (p.phase.isNotEmpty()) record.phase = p.phase
         if (isHls) {
             record.progress = if (total > 0) ((done * 100) / total).coerceIn(0, 99) else 0
-            record.totalBytes = if (done > 0 && total > 0) (bytes * total) / done else -1L
+            record.totalBytes = if (done >= 4 && total > 0) (bytes * total) / done else -1L
         } else if (p.totalBytes > 0L) {
             record.totalBytes = p.totalBytes
             record.progress = ((bytes * 100L) / p.totalBytes).toInt().coerceIn(0, 99)

@@ -892,7 +892,7 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
         }
 
-        items.forEach { media ->
+        fun buildCard(media: VideoSnifferManager.SniffedMedia, isBest: Boolean): LinearLayout {
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 background = roundBg(Color.WHITE, 32f)
@@ -903,20 +903,67 @@ class MainActivity : AppCompatActivity() {
                 ).apply { bottomMargin = 16 }
             }
 
-            val titleTv = TextView(this).apply {
+            if (isBest && items.size > 1) {
+                card.addView(TextView(this).apply {
+                    text = "BEST MATCH"
+                    textSize = 10f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(Color.parseColor("#24C16B"))
+                    setPadding(0, 0, 0, 6)
+                })
+            }
+
+            card.addView(TextView(this).apply {
                 text = media.title
                 textSize = 14f
                 maxLines = 2
                 setTypeface(null, Typeface.BOLD)
                 setTextColor(Color.parseColor("#141414"))
-            }
+            })
 
-            val urlPreview = TextView(this).apply {
-                text = media.url.take(56)
+            card.addView(TextView(this).apply {
+                text = try {
+                    Uri.parse(media.url).host ?: media.url.take(40)
+                } catch (_: Exception) {
+                    media.url.take(40)
+                }
                 textSize = 11f
                 maxLines = 1
                 setTextColor(Color.parseColor("#7A808A"))
                 setPadding(0, 4, 0, 14)
+            })
+
+            if (media.variants.size >= 2) {
+                val chipRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, 0, 0, 14)
+                }
+                chipRow.addView(TextView(this).apply {
+                    text = "Download as"
+                    textSize = 11f
+                    setTextColor(Color.parseColor("#7A808A"))
+                    setPadding(0, 0, 14, 0)
+                })
+                media.variants.take(5).forEach { v ->
+                    chipRow.addView(TextView(this).apply {
+                        text = v.qualityLabel.ifEmpty { "?" }
+                        textSize = 12f
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(Color.parseColor("#181C24"))
+                        background = roundBg(Color.parseColor("#E6E9EE"), 20f)
+                        setPadding(22, 10, 22, 10)
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { rightMargin = 10 }
+                        setOnClickListener {
+                            dialog.dismiss()
+                            downloadHelper.startVideoStreamDownload(v)
+                        }
+                    })
+                }
+                card.addView(chipRow)
             }
 
             val btnRow = LinearLayout(this).apply {
@@ -925,7 +972,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             val playBtn = TextView(this).apply {
-                text = "▶ Play (2×)"
+                text = "▶ Play"
                 textSize = 13f
                 setTypeface(null, Typeface.BOLD)
                 setTextColor(Color.WHITE)
@@ -966,10 +1013,34 @@ class MainActivity : AppCompatActivity() {
 
             btnRow.addView(playBtn)
             btnRow.addView(dlBtn)
-            card.addView(titleTv)
-            card.addView(urlPreview)
             card.addView(btnRow)
-            listCol.addView(card)
+            return card
+        }
+
+        listCol.addView(buildCard(items.first(), true))
+
+        val others = items.drop(1)
+        if (others.isNotEmpty()) {
+            val moreHolder = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                visibility = View.GONE
+            }
+            others.forEach { moreHolder.addView(buildCard(it, false)) }
+
+            val moreBtn = TextView(this).apply {
+                text = "Show ${others.size} other stream${if (others.size > 1) "s" else ""}  ▾"
+                textSize = 13f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor("#4B5563"))
+                gravity = Gravity.CENTER
+                setPadding(0, 20, 0, 20)
+                setOnClickListener {
+                    visibility = View.GONE
+                    moreHolder.visibility = View.VISIBLE
+                }
+            }
+            listCol.addView(moreBtn)
+            listCol.addView(moreHolder)
         }
 
         scroll.addView(listCol)

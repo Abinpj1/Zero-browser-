@@ -26,12 +26,13 @@ class VideoSnifferManager {
         val durationSec: Int = -1,
         val audioUrl: String = "",   // separate audio playlist that belongs to this video (if any)
         val masterUrl: String = "",  // the master playlist this quality came from (if any)
-        val isLive: Boolean = false
+        val isLive: Boolean = false,
+        val variants: List<SniffedMedia> = emptyList() // other qualities of this same video
     )
 
     private val tabMediaMap = ConcurrentHashMap<Long, MutableList<SniffedMedia>>()
     private val seenUrlsPerTab = ConcurrentHashMap<Long, MutableSet<String>>()
-    private val probeExecutor = Executors.newFixedThreadPool(3)
+    private val probeExecutor = Executors.newFixedThreadPool(6)
 
     private val videoExtensions = listOf(".m3u8", ".mp4", ".mpd", ".webm", ".mkv", ".mov")
     private val streamPathKeywords = listOf(
@@ -552,11 +553,34 @@ class VideoSnifferManager {
         val copy = synchronized(list) { list.toList() }
         val longest = copy.maxOfOrNull { it.durationSec } ?: -1
         val hasStrong = copy.any { it.priority >= 60 }
-        return copy.filter { m ->
+        val filtered = copy.filter { m ->
             val shortClip = longest >= 120 && m.durationSec in 1..59
             val weakDecoy = hasStrong && m.priority <= 20
             !shortClip && !weakDecoy
         }
+
+        // One entry per video: a master playlist and all its qualities become a single card
+        val groups = LinkedHashMap<String, MutableList<SniffedMedia>>()
+        for (m in filtered) {
+            val key = if (m.masterUrl.isNotEmpty()) m.masterUrl else m.url
+            groups.getOrPut(key) { ArrayList() }.add(m)
+        }
+        val result = ArrayList<SniffedMedia>()
+        for ((key, members) in groups) {
+            val master = members.firstOrNull { it.url == key }
+            val others = members.filter { it.url != key }.sortedByDescending { it.priority }
+            val rep = master ?: others.firstOrNull() ?: members.first()
+            result.add(rep.copy(variants = others.filter { it.url != rep.url }))
+        }
+
+        // Longest video first (that is the real one), then unknown length, then short clips
+        return result.sortedWith(
+            compareByDescending<SniffedMedia> {
+                if (it.durationSec >= 120) 2 else if (it.durationSec < 0) 1 else 0
+            }
+                .thenByDescending { it.durationSec }
+                .thenByDescending { it.priority }
+        )
     }
 
     fun clearTab(tabId: Long) {
@@ -573,9 +597,14 @@ class VideoSnifferManager {
         }
     }
 
+    // Only whole words like "720p" count, so random letters inside long links never match
+    private val qualityRegex = Regex(
+        "(?<![A-Za-z0-9])(2160p|1440p|1080p|720p|480p|360p)(?![A-Za-z0-9])",
+        RegexOption.IGNORE_CASE
+    )
+
     private fun extractQualityHint(urlStr: String): String {
-        return Regex("(2160p|4k|1440p|1080p|720p|480p|360p)", RegexOption.IGNORE_CASE)
-            .find(urlStr)?.value?.lowercase()?.replace("4k", "2160p") ?: ""
+        return qualityRegex.find(urlStr)?.value?.lowercase() ?: ""
     }
 
     private fun cleanPageTitle(pageTitle: String, uri: Uri): String {

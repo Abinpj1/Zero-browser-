@@ -9,7 +9,8 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.RandomAccessFile
-import java.net.HttpURLConnection
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
@@ -19,10 +20,18 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import okhttp3.Call
+import okhttp3.ConnectionPool
+import okhttp3.Dns
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
 import javax.crypto.Cipher
 import javax.crypto.CipherInputStream
 import javax.crypto.spec.IvParameterSpec
@@ -73,67 +82,108 @@ class JobProgress(private val onUpdate: (JobProgress) -> Unit) {
 // Networking helpers
 // ---------------------------------------------------------------------------------------------
 
-object Net {
-    private val redirectCodes = setOf(301, 302, 303, 307, 308)
+/** Book-keeping for one try at downloading one piece, so a watchdog can spot and cut a stuck connection. */
+class Attempt {
+    val startedAt = System.currentTimeMillis()
+    @Volatile var lastByteAt = startedAt
+    @Volatile var call: Call? = null
+    @Volatile var stalled = false
+    val bytes = AtomicLong(0L)
+}
 
-    /** Opens a connection, follows redirects by hand (also http -> https) and applies the page headers. */
-    fun connect(url: String, h: StreamHeaders, rangeStart: Long = -1L, rangeLen: Long = -1L): HttpURLConnection {
-        var current = url
-        for (hop in 0..6) {
-            val conn = URL(current).openConnection() as HttpURLConnection
-            conn.connectTimeout = 15000
-            conn.readTimeout = 25000
-            conn.instanceFollowRedirects = false
-            if (h.userAgent.isNotBlank()) conn.setRequestProperty("User-Agent", h.userAgent)
-            if (h.referer.isNotBlank()) conn.setRequestProperty("Referer", h.referer)
-            if (h.origin.isNotBlank()) conn.setRequestProperty("Origin", h.origin)
-            if (h.cookie.isNotBlank()) conn.setRequestProperty("Cookie", h.cookie)
-            conn.setRequestProperty("Accept", "*/*")
-            conn.setRequestProperty("Accept-Encoding", "identity")
-            if (rangeStart >= 0L) {
-                val end = if (rangeLen > 0L) (rangeStart + rangeLen - 1L).toString() else ""
-                conn.setRequestProperty("Range", "bytes=$rangeStart-$end")
-            }
-            val code = conn.responseCode
-            if (code in redirectCodes) {
-                val loc = conn.getHeaderField("Location")
-                conn.disconnect()
-                if (loc.isNullOrBlank()) throw IOException("Bad redirect")
-                current = URL(URL(current), loc).toString()
-                continue
-            }
-            return conn
+class HttpResult(private val response: Response) : java.io.Closeable {
+    val code: Int get() = response.code
+    val contentType: String get() = response.header("Content-Type") ?: ""
+    val contentLength: Long get() = response.body?.contentLength() ?: -1L
+    fun header(name: String): String? = response.header(name)
+    fun stream(): InputStream = response.body?.byteStream() ?: throw IOException("Empty response")
+    override fun close() {
+        try {
+            response.close()
+        } catch (_: Exception) {
         }
-        throw IOException("Too many redirects")
+    }
+}
+
+object Net {
+    // Many phones (Jio, for example) have IPv6 that hangs on some servers, so try IPv4 first.
+    private val ipv4First = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            val all = Dns.SYSTEM.lookup(hostname)
+            return all.sortedBy { if (it is Inet4Address) 0 else 1 }
+        }
+    }
+
+    // HTTP/1.1 gives every connection its own full-speed socket (HTTP/2 squeezes them into one).
+    val client: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .dns(ipv4First)
+            .connectionPool(ConnectionPool(24, 2, TimeUnit.MINUTES))
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+
+    private fun clean(v: String): String = v.filter { it.code in 32..126 }
+
+    fun open(
+        url: String,
+        h: StreamHeaders,
+        rangeStart: Long = -1L,
+        rangeLen: Long = -1L,
+        attempt: Attempt? = null
+    ): HttpResult {
+        val rb = Request.Builder().url(url)
+        if (h.userAgent.isNotBlank()) rb.header("User-Agent", clean(h.userAgent))
+        if (h.referer.isNotBlank()) rb.header("Referer", clean(h.referer))
+        if (h.origin.isNotBlank()) rb.header("Origin", clean(h.origin))
+        if (h.cookie.isNotBlank()) rb.header("Cookie", clean(h.cookie))
+        rb.header("Accept", "*/*")
+        if (rangeStart >= 0L) {
+            val end = if (rangeLen > 0L) (rangeStart + rangeLen - 1L).toString() else ""
+            rb.header("Range", "bytes=$rangeStart-$end")
+        }
+        val call = client.newCall(rb.build())
+        attempt?.call = call
+        return HttpResult(call.execute())
     }
 
     fun readText(url: String, h: StreamHeaders): String {
-        val conn = connect(url, h)
-        try {
-            val code = conn.responseCode
-            if (code !in 200..299) throw IOException("HTTP $code")
-            return conn.inputStream.bufferedReader().use { it.readText() }
-        } finally {
-            conn.disconnect()
+        var last = "unknown"
+        for (i in 1..3) {
+            try {
+                val text = open(url, h).use { r ->
+                    if (r.code !in 200..299) throw IOException("HTTP ${r.code}")
+                    r.stream().bufferedReader().use { it.readText() }
+                }
+                return text
+            } catch (e: Exception) {
+                last = e.message ?: e.javaClass.simpleName
+                Thread.sleep(300L * i)
+            }
         }
+        throw IOException("Could not load the playlist: $last")
     }
 
     fun readBytes(url: String, h: StreamHeaders, rangeStart: Long, rangeLen: Long): ByteArray {
-        val conn = connect(url, h, rangeStart, rangeLen)
-        try {
-            val code = conn.responseCode
-            if (code !in 200..299) throw IOException("HTTP $code")
-            val all = conn.inputStream.use { it.readBytes() }
-            if (rangeStart >= 0L && code == 200 && rangeLen > 0L) {
+        val bytes = open(url, h, rangeStart, rangeLen).use { r ->
+            if (r.code !in 200..299) throw IOException("HTTP ${r.code}")
+            val all = r.stream().use { it.readBytes() }
+            if (rangeStart >= 0L && r.code == 200 && rangeLen > 0L) {
                 // The server ignored the range and sent the whole file, so cut the piece out.
                 val from = rangeStart.toInt().coerceAtMost(all.size)
                 val to = (rangeStart + rangeLen).toInt().coerceAtMost(all.size)
-                return all.copyOfRange(from, to)
+                all.copyOfRange(from, to)
+            } else {
+                all
             }
-            return all
-        } finally {
-            conn.disconnect()
         }
+        return bytes
     }
 
     fun resolve(base: String, ref: String): String {
@@ -461,6 +511,55 @@ class HlsResult(val video: File, val audio: File?, val fmp4: Boolean, val adSkip
 object HlsDownloader {
     private const val WORKERS = 8
 
+    /** A gate that lets only N connections run at once, and can be made narrower while running. */
+    private class Gate(n: Int) : Semaphore(n, true) {
+        fun shrink(k: Int) {
+            reducePermits(k)
+        }
+    }
+
+    /** Shared state of one track: running tries, the connection gate, and the stuck-connection watchdog. */
+    private class TrackState(workers: Int) {
+        val limit = AtomicInteger(workers)
+        val gate = Gate(workers)
+        val running = ConcurrentHashMap<Int, Attempt>()
+        private val lastShrinkAt = AtomicLong(0L)
+
+        /** The server is choking on too many connections: use fewer (never fewer than 2). */
+        fun onStall() {
+            val now = System.currentTimeMillis()
+            val last = lastShrinkAt.get()
+            if (now - last < 3000L) return
+            val cur = limit.get()
+            if (cur <= 2) return
+            if (!lastShrinkAt.compareAndSet(last, now)) return
+            val dec = (cur / 3).coerceAtLeast(1).coerceAtMost(cur - 2)
+            limit.addAndGet(-dec)
+            gate.shrink(dec)
+        }
+
+        /** Cuts any connection that sends nothing for 8 s, or crawls under 40 KB/s after 20 s. */
+        fun watchdog() {
+            val now = System.currentTimeMillis()
+            for (att in running.values) {
+                if (att.stalled) continue
+                val idle = now - att.lastByteAt
+                val age = now - att.startedAt
+                val avg = if (age > 0L) att.bytes.get() * 1000L / age else 0L
+                if (idle > 8000L || (age > 20000L && avg < 40_000L)) {
+                    att.stalled = true
+                    att.call?.cancel()
+                }
+            }
+        }
+
+        fun cancelAll() {
+            for (att in running.values) {
+                att.call?.cancel()
+            }
+        }
+    }
+
     private class LimitedInputStream(private val src: InputStream, private var left: Long) : InputStream() {
         override fun read(): Int {
             if (left <= 0L) return -1
@@ -552,14 +651,18 @@ object HlsDownloader {
     ) {
         val keys = ConcurrentHashMap<String, ByteArray>()
         val n = t.segments.size
-        val pool = Executors.newFixedThreadPool(minOf(WORKERS, n).coerceAtLeast(1))
+        val workers = minOf(WORKERS, n).coerceAtLeast(1)
+        val state = TrackState(workers)
+        val pool = Executors.newFixedThreadPool(workers)
         val futures = arrayOfNulls<Future<File>>(n)
         val window = WORKERS * 3
 
         fun submit(i: Int) {
             val seg = t.segments[i]
             val tmp = File(workDir, "p_${tag}_$i")
-            futures[i] = pool.submit(Callable<File> { fetchSegment(seg, h, keys, tmp, progress, cancelled) })
+            futures[i] = pool.submit(Callable<File> {
+                fetchSegment(i, seg, h, keys, tmp, state, progress, cancelled)
+            })
         }
 
         try {
@@ -569,7 +672,7 @@ object HlsDownloader {
                 for (i in 0 until n) {
                     val seg = t.segments[i]
                     val pending = futures[i] ?: throw IOException("Internal error")
-                    val part = Net.waitFor(pending, progress, cancelled)
+                    val part = awaitSegment(pending, state, progress, cancelled)
                     futures[i] = null
 
                     val m = seg.map
@@ -586,7 +689,30 @@ object HlsDownloader {
                 }
             }
         } finally {
+            state.cancelAll()
             pool.shutdownNow()
+        }
+    }
+
+    /** Waits for the next part, and every half second checks for stuck connections. */
+    private fun awaitSegment(
+        f: Future<File>,
+        state: TrackState,
+        progress: JobProgress,
+        cancelled: () -> Boolean
+    ): File {
+        while (true) {
+            if (cancelled()) throw DownloadCancelled()
+            try {
+                return f.get(500, TimeUnit.MILLISECONDS)
+            } catch (_: TimeoutException) {
+                state.watchdog()
+                progress.tick()
+            } catch (e: ExecutionException) {
+                val c = e.cause
+                if (c is DownloadCancelled) throw c
+                throw IOException(c?.message ?: "Part failed")
+            }
         }
     }
 
@@ -613,19 +739,25 @@ object HlsDownloader {
     }
 
     private fun fetchSegment(
+        index: Int,
         seg: Segment,
         h: StreamHeaders,
         keys: ConcurrentHashMap<String, ByteArray>,
         tmp: File,
+        state: TrackState,
         progress: JobProgress,
         cancelled: () -> Boolean
     ): File {
         var lastErr = "unknown"
-        for (attempt in 1..6) {
+        for (attempt in 1..8) {
             if (cancelled()) throw DownloadCancelled()
+            var pause = 0L
+            state.gate.acquire()
+            val att = Attempt()
+            state.running[index] = att
             val counter = AtomicLong(0L)
             try {
-                downloadSegmentOnce(seg, h, keys, tmp, progress, counter, cancelled)
+                downloadSegmentOnce(seg, h, keys, tmp, progress, counter, att, cancelled)
                 progress.partsDone.incrementAndGet()
                 progress.tick()
                 return tmp
@@ -633,9 +765,22 @@ object HlsDownloader {
                 throw e
             } catch (e: Exception) {
                 progress.bytes.addAndGet(-counter.get())
-                lastErr = e.message ?: e.javaClass.simpleName
-                Thread.sleep(400L * attempt)
+                val msg = e.message ?: e.javaClass.simpleName
+                lastErr = if (att.stalled) "connection stalled" else msg
+                if (att.stalled) {
+                    state.onStall()
+                    pause = 150L
+                } else if (msg.contains("429") || msg.contains("503")) {
+                    state.onStall()
+                    pause = 1500L
+                } else {
+                    pause = 400L * attempt
+                }
+            } finally {
+                state.running.remove(index)
+                state.gate.release()
             }
+            Thread.sleep(pause)
         }
         throw IOException("A video part failed after several tries: $lastErr")
     }
@@ -647,16 +792,16 @@ object HlsDownloader {
         tmp: File,
         progress: JobProgress,
         counter: AtomicLong,
+        att: Attempt,
         cancelled: () -> Boolean
     ) {
-        val conn = Net.connect(seg.url, h, seg.rangeStart, seg.rangeLen)
-        try {
-            val code = conn.responseCode
+        Net.open(seg.url, h, seg.rangeStart, seg.rangeLen, att).use { r ->
+            val code = r.code
             if (code !in 200..299) throw IOException("HTTP $code")
-            val ct = conn.contentType?.lowercase(Locale.US) ?: ""
+            val ct = r.contentType.lowercase(Locale.US)
             if (ct.startsWith("text/")) throw IOException("The server sent a web page instead of video")
 
-            var input: InputStream = conn.inputStream
+            var input: InputStream = r.stream()
             if (seg.rangeStart >= 0L) {
                 if (code == 200) skipFully(input, seg.rangeStart)
                 if (seg.rangeLen > 0L) input = LimitedInputStream(input, seg.rangeLen)
@@ -676,17 +821,27 @@ object HlsDownloader {
                     val buf = ByteArray(64 * 1024)
                     while (true) {
                         if (cancelled()) throw DownloadCancelled()
-                        val r = src.read(buf)
-                        if (r < 0) break
-                        os.write(buf, 0, r)
-                        counter.addAndGet(r.toLong())
-                        progress.bytes.addAndGet(r.toLong())
+                        val n = src.read(buf)
+                        if (n < 0) break
+                        os.write(buf, 0, n)
+                        att.lastByteAt = System.currentTimeMillis()
+                        att.bytes.addAndGet(n.toLong())
+                        counter.addAndGet(n.toLong())
+                        progress.bytes.addAndGet(n.toLong())
                     }
                 }
             }
             if (tmp.length() == 0L) throw IOException("Empty part")
-        } finally {
-            conn.disconnect()
+            if (key == null && tmp.length() < 65536L) {
+                val head = tmp.inputStream().use { ins ->
+                    val b = ByteArray(64)
+                    val got = ins.read(b)
+                    if (got > 0) String(b, 0, got, Charsets.ISO_8859_1).trimStart().lowercase(Locale.US) else ""
+                }
+                if (head.startsWith("<!doctype") || head.startsWith("<html") || head.startsWith("{\"error")) {
+                    throw IOException("The server sent an error page instead of video")
+                }
+            }
         }
     }
 
@@ -729,16 +884,12 @@ object DirectDownloader {
     /** Size of the file if the server supports ranges, otherwise -1. */
     private fun probeSize(url: String, h: StreamHeaders): Long {
         return try {
-            val conn = Net.connect(url, h, 0L, 1L)
-            try {
-                if (conn.responseCode == 206) {
-                    val cr = conn.getHeaderField("Content-Range") ?: ""
-                    cr.substringAfterLast('/').trim().toLongOrNull() ?: -1L
+            Net.open(url, h, 0L, 1L).use { r ->
+                if (r.code == 206) {
+                    (r.header("Content-Range") ?: "").substringAfterLast('/').trim().toLongOrNull() ?: -1L
                 } else {
                     -1L
                 }
-            } finally {
-                conn.disconnect()
             }
         } catch (_: Exception) {
             -1L
@@ -757,29 +908,25 @@ object DirectDownloader {
     }
 
     private fun single(url: String, h: StreamHeaders, out: File, progress: JobProgress, cancelled: () -> Boolean) {
-        val conn = Net.connect(url, h)
-        try {
-            val code = conn.responseCode
-            if (code !in 200..299) throw IOException("HTTP $code")
-            val ct = conn.contentType?.lowercase(Locale.US) ?: ""
+        Net.open(url, h).use { r ->
+            if (r.code !in 200..299) throw IOException("HTTP ${r.code}")
+            val ct = r.contentType.lowercase(Locale.US)
             if (ct.startsWith("text/")) throw IOException("The server sent a web page instead of video")
-            progress.totalBytes = conn.contentLengthLong
+            progress.totalBytes = r.contentLength
             progress.phase = "Downloading"
-            conn.inputStream.use { input ->
+            r.stream().use { input ->
                 FileOutputStream(out).use { os ->
                     val buf = ByteArray(64 * 1024)
                     while (true) {
                         if (cancelled()) throw DownloadCancelled()
-                        val r = input.read(buf)
-                        if (r < 0) break
-                        os.write(buf, 0, r)
-                        progress.bytes.addAndGet(r.toLong())
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        os.write(buf, 0, n)
+                        progress.bytes.addAndGet(n.toLong())
                         progress.tick()
                     }
                 }
             }
-        } finally {
-            conn.disconnect()
         }
     }
 
@@ -835,18 +982,17 @@ object DirectDownloader {
             if (cancelled()) throw DownloadCancelled()
             if (attempt >= 6) throw IOException("A download part failed: $lastErr")
             try {
-                val conn = Net.connect(url, h, pos, end - pos + 1L)
-                try {
-                    if (conn.responseCode != 206) {
-                        throw IOException("The server stopped allowing ranges (HTTP ${conn.responseCode})")
+                Net.open(url, h, pos, end - pos + 1L).use { r ->
+                    if (r.code != 206) {
+                        throw IOException("The server stopped allowing ranges (HTTP ${r.code})")
                     }
-                    conn.inputStream.use { input ->
+                    r.stream().use { input ->
                         val buf = ByteArray(64 * 1024)
                         while (pos <= end) {
                             if (cancelled()) throw DownloadCancelled()
-                            val r = input.read(buf)
-                            if (r < 0) break
-                            val take = minOf(r.toLong(), end - pos + 1L).toInt()
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            val take = minOf(n.toLong(), end - pos + 1L).toInt()
                             val bb = ByteBuffer.wrap(buf, 0, take)
                             var writePos = pos
                             while (bb.hasRemaining()) {
@@ -856,8 +1002,6 @@ object DirectDownloader {
                             progress.bytes.addAndGet(take.toLong())
                         }
                     }
-                } finally {
-                    conn.disconnect()
                 }
                 if (pos <= end) {
                     attempt++
@@ -866,7 +1010,7 @@ object DirectDownloader {
                 }
             } catch (e: DownloadCancelled) {
                 throw e
-            } catch (e: IOException) {
+            } catch (e: Exception) {
                 attempt++
                 lastErr = e.message ?: "network error"
                 Thread.sleep(400L * attempt)
