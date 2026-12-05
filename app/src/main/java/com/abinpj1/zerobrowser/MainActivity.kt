@@ -73,6 +73,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var engineBadge: TextView
     private lateinit var refreshPill: TextView
     private lateinit var mediaSniffPill: TextView
+    private var navBackCell: View? = null
+    private var navForwardCell: View? = null
 
     private val tabs = mutableListOf<TabItem>()
     private var activeIndex = 0
@@ -469,8 +471,14 @@ class MainActivity : AppCompatActivity() {
             attachBounceClick { openTabSwitcherDialog() }
         }
 
-        bottomBar.addView(navCell(HyperIconView.BACK) { currentTab()?.webView?.takeIf { it.canGoBack() }?.goBack() })
-        bottomBar.addView(navCell(HyperIconView.FORWARD) { currentTab()?.webView?.takeIf { it.canGoForward() }?.goForward() })
+        val backCell = navCell(HyperIconView.BACK) { currentTab()?.webView?.takeIf { it.canGoBack() }?.goBack() }
+        val forwardCell = navCell(HyperIconView.FORWARD) { currentTab()?.webView?.takeIf { it.canGoForward() }?.goForward() }
+        backCell.alpha = 0.3f
+        forwardCell.alpha = 0.3f
+        navBackCell = backCell
+        navForwardCell = forwardCell
+        bottomBar.addView(backCell)
+        bottomBar.addView(forwardCell)
         bottomBar.addView(navCell(HyperIconView.HOME) { currentTab()?.let { loadUrlInTab(it, HOME_INTERNAL_URL) } })
         bottomBar.addView(tabCell)
         bottomBar.addView(navCell(HyperIconView.MENU) { openMainMenuSheet() })
@@ -1187,6 +1195,7 @@ class MainActivity : AppCompatActivity() {
 
                 override fun onPageFinished(view: WebView?, pageUrl: String?) {
                     val tab = tabs.find { it.webView == view }
+                    if (view == currentTab()?.webView) updateNavButtons()
                     if (!isHomeUrl(tab?.url) && !isHomeUrl(pageUrl)) {
                         injectSafeAreaPadding(view)
                         view?.evaluateJavascript(mediaSnifferHookJs, null)
@@ -1323,14 +1332,16 @@ class MainActivity : AppCompatActivity() {
         resetPullIndicator()
         webContainer.removeAllViews()
         target.webView.alpha = 0f
+        target.webView.translationY = 20f * resources.displayMetrics.density
         webContainer.addView(
             target.webView,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
         )
         target.webView.animate()
             .alpha(1f)
-            .setDuration(150)
-            .setInterpolator(DecelerateInterpolator())
+            .translationY(0f)
+            .setDuration(260)
+            .setInterpolator(DecelerateInterpolator(2f))
             .start()
 
         window.setFlags(
@@ -1341,6 +1352,7 @@ class MainActivity : AppCompatActivity() {
         urlBar.setText(if (target.isPrivate && display.isNotEmpty()) "🕶 $display" else display)
         tabCountBtn.text = tabs.size.toString()
         updateMediaPillForCurrentTab()
+        updateNavButtons()
         persistOpenTabs()
     }
 
@@ -1989,48 +2001,71 @@ body {
         ui.animateIn(scroll, page)
     }
 
+    private fun updateNavButtons() {
+        val wv = currentTab()?.webView
+        val canBack = wv?.canGoBack() == true
+        val canFwd = wv?.canGoForward() == true
+        navBackCell?.animate()?.alpha(if (canBack) 1f else 0.3f)?.setDuration(150)?.start()
+        navForwardCell?.animate()?.alpha(if (canFwd) 1f else 0.3f)?.setDuration(150)?.start()
+    }
+
     private fun openHistoryDialog(
         parentSettingsDialog: Dialog? = null,
         onHistoryChanged: (() -> Unit)? = null
     ) {
-        val dialog = Dialog(this, android.R.style.Theme_DeviceDefault_Light_NoActionBar_Fullscreen)
+        val theme = HyperTheme.from(this)
+        val ui = HyperUi(this, theme)
+        val dialog = Dialog(
+            this,
+            if (theme.dark) android.R.style.Theme_DeviceDefault_NoActionBar_Fullscreen
+            else android.R.style.Theme_DeviceDefault_Light_NoActionBar_Fullscreen
+        )
+        dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(theme.bg))
+
         val rootLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#F2F4F7"))
-            setPadding(40, 36, 40, 36)
+            setBackgroundColor(theme.bg)
+            setPadding(ui.dp(16), ui.dp(12), ui.dp(16), 0)
         }
+        rootLayout.setOnApplyWindowInsetsListener { v, insets ->
+            v.setPadding(ui.dp(16), ui.dp(12) + insets.systemWindowInsetTop, ui.dp(16), insets.systemWindowInsetBottom)
+            insets
+        }
+        val closeHistory = { ui.animateOut(rootLayout) { dialog.dismiss() } }
 
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, 28)
+            setPadding(0, 0, 0, ui.dp(14))
         }
         val backBtn = TextView(this).apply {
             text = "‹"
-            textSize = 24f
+            textSize = 26f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#111111"))
+            setTextColor(theme.text)
             gravity = Gravity.CENTER
-            background = roundBg(Color.WHITE, 45f)
-            layoutParams = LinearLayout.LayoutParams(96, 96)
-            attachBounceClick { dialog.dismiss() }
+            background = roundBg(theme.card, ui.dpf(22))
+            layoutParams = LinearLayout.LayoutParams(ui.dp(44), ui.dp(44))
+            hyperPress(0.88f)
+            setOnClickListener { closeHistory() }
         }
         val titleTv = TextView(this).apply {
             text = "History"
-            textSize = 19f
+            textSize = 24f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#111111"))
-            gravity = Gravity.CENTER
+            setTextColor(theme.text)
+            setPadding(ui.dp(14), 0, 0, 0)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         val clearBtn = TextView(this).apply {
             text = "Clear"
             textSize = 13f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#E53935"))
+            setTextColor(theme.danger)
             gravity = Gravity.CENTER
-            background = roundBg(Color.WHITE, 36f)
-            setPadding(24, 14, 24, 14)
+            background = roundBg(theme.card, ui.dpf(18))
+            setPadding(ui.dp(16), ui.dp(9), ui.dp(16), ui.dp(9))
+            hyperPress(0.9f)
         }
         header.addView(backBtn)
         header.addView(titleTv)
@@ -2038,6 +2073,7 @@ body {
         rootLayout.addView(header)
 
         val scroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 0,
@@ -2046,6 +2082,7 @@ body {
         }
         val listContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            setPadding(0, 0, 0, ui.dp(24))
         }
         scroll.addView(listContainer)
         rootLayout.addView(scroll)
@@ -2059,72 +2096,48 @@ body {
                 listContainer.addView(TextView(this).apply {
                     text = "No browsing history yet"
                     textSize = 15f
-                    setTextColor(Color.parseColor("#7A808A"))
+                    setTextColor(theme.sub)
                     gravity = Gravity.CENTER
-                    setPadding(0, 140, 0, 0)
+                    setPadding(0, ui.dp(80), 0, 0)
                 })
                 return
             }
+            val card = ui.card()
             items.forEachIndexed { idx, item ->
-                val card = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    background = roundBg(Color.WHITE, 32f)
-                    setPadding(32, 22, 20, 22)
-                    layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply { bottomMargin = 16 }
-                    setOnClickListener {
-                        dialog.dismiss()
-                        parentSettingsDialog?.dismiss()
-                        currentTab()?.let { loadUrlInTab(it, item.url) }
-                    }
+                val host = try {
+                    Uri.parse(item.url).host ?: ""
+                } catch (_: Exception) {
+                    ""
                 }
-                val textCol = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                }
-                val hTitle = TextView(this).apply {
-                    text = item.title
-                    textSize = 15f
-                    maxLines = 1
-                    setTypeface(null, Typeface.BOLD)
-                    setTextColor(Color.parseColor("#141414"))
-                }
-                val hSub = TextView(this).apply {
-                    val whenStr = if (item.time > 0L) " • ${timeFmt.format(Date(item.time))}" else ""
-                    text = item.url.removePrefix("https://").removePrefix("http://").take(42) + whenStr
-                    textSize = 12f
-                    maxLines = 1
-                    setTextColor(Color.parseColor("#7A808A"))
-                    setPadding(0, 4, 0, 0)
-                }
-                textCol.addView(hTitle)
-                textCol.addView(hSub)
-
-                val delBtn = TextView(this).apply {
-                    text = "✕"
-                    textSize = 15f
-                    setTextColor(Color.parseColor("#8E9299"))
-                    setPadding(24, 12, 12, 12)
-                    setOnClickListener {
-                        val updated = getHistory().toMutableList()
-                        if (idx in updated.indices) {
-                            updated.removeAt(idx)
-                            saveHistory(updated)
-                            onHistoryChanged?.invoke()
-                            renderHistoryList()
+                val shownTitle = if (item.title.isBlank()) host else item.title
+                val letter = shownTitle.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "•"
+                val hue = Math.abs(shownTitle.hashCode() % 360)
+                val whenStr = if (item.time > 0L) " • ${timeFmt.format(Date(item.time))}" else ""
+                val sub = item.url.removePrefix("https://").removePrefix("http://").take(40) + whenStr
+                card.addRow(
+                    ui.historyRow(
+                        letter, hue, shownTitle, sub,
+                        onClick = {
+                            closeHistory()
+                            parentSettingsDialog?.dismiss()
+                            currentTab()?.let { loadUrlInTab(it, item.url) }
+                        },
+                        onDelete = {
+                            val updated = getHistory().toMutableList()
+                            if (idx in updated.indices) {
+                                updated.removeAt(idx)
+                                saveHistory(updated)
+                                onHistoryChanged?.invoke()
+                                renderHistoryList()
+                            }
                         }
-                    }
-                }
-                card.addView(textCol)
-                card.addView(delBtn)
-                listContainer.addView(card)
+                    )
+                )
             }
+            listContainer.addView(card, ui.cardParams())
         }
 
-        clearBtn.attachBounceClick {
+        clearBtn.setOnClickListener {
             saveHistory(emptyList())
             onHistoryChanged?.invoke()
             renderHistoryList()
@@ -2133,100 +2146,216 @@ body {
 
         renderHistoryList()
         dialog.setContentView(rootLayout)
+        dialog.setOnKeyListener { _, keyCode, event ->
+            if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+                closeHistory()
+                true
+            } else {
+                false
+            }
+        }
         dialog.show()
+        ui.animateIn(rootLayout, rootLayout)
     }
 
     private fun openTabSwitcherDialog() {
+        val theme = HyperTheme.from(this)
+        val ui = HyperUi(this, theme)
         val dialog = Dialog(this)
-        val container = LinearLayout(this).apply {
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+
+        val r = ui.dpf(28)
+        val sheet = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundBg(Color.parseColor("#F2F4F7"), 44f)
-            setPadding(36, 36, 36, 36)
+            val bg = GradientDrawable()
+            bg.setColor(theme.bg)
+            bg.cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
+            background = bg
+            setPadding(ui.dp(16), ui.dp(10), ui.dp(16), ui.dp(24))
         }
 
-        val topRow = LinearLayout(this).apply {
+        val handleLp = LinearLayout.LayoutParams(ui.dp(40), ui.dp(4))
+        handleLp.gravity = Gravity.CENTER_HORIZONTAL
+        handleLp.bottomMargin = ui.dp(14)
+        sheet.addView(View(this).apply {
+            background = roundBg(theme.trackOff, ui.dpf(2))
+            layoutParams = handleLp
+        })
+
+        fun closeThen(after: () -> Unit) {
+            sheet.animate()
+                .translationY(ui.dp(480).toFloat())
+                .setDuration(220)
+                .setInterpolator(android.view.animation.AccelerateInterpolator())
+                .withEndAction {
+                    dialog.dismiss()
+                    after()
+                }
+                .start()
+        }
+
+        val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, 24)
+            setPadding(ui.dp(4), 0, 0, ui.dp(14))
         }
-        val title = TextView(this).apply {
+        val titleTv = TextView(this).apply {
             text = "Tabs (${tabs.size})"
-            textSize = 18f
+            textSize = 22f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#111111"))
+            setTextColor(theme.text)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val newTabBtn = TextView(this).apply {
-            text = "+ New"
-            textSize = 14f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            background = roundBg(Color.parseColor("#111111"), 32f)
-            setPadding(28, 14, 28, 14)
-            attachBounceClick {
-                dialog.dismiss()
-                createNewTab(HOME_INTERNAL_URL, isPrivate = false)
-            }
         }
         val privateBtn = TextView(this).apply {
             text = "🕶 Private"
-            textSize = 14f
+            textSize = 13f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#111111"))
-            background = roundBg(Color.WHITE, 32f)
-            setPadding(28, 14, 28, 14)
-            attachBounceClick {
-                dialog.dismiss()
-                createNewTab(HOME_INTERNAL_URL, isPrivate = true)
-            }
+            setTextColor(theme.text)
+            background = roundBg(theme.card, ui.dpf(18))
+            setPadding(ui.dp(14), ui.dp(9), ui.dp(14), ui.dp(9))
+            hyperPress(0.9f)
+            setOnClickListener { closeThen { createNewTab(HOME_INTERNAL_URL, isPrivate = true) } }
         }
-        topRow.addView(title)
-        topRow.addView(privateBtn)
-        topRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(16, 1) })
-        topRow.addView(newTabBtn)
-        container.addView(topRow)
+        val newBtn = TextView(this).apply {
+            text = "+ New"
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            background = roundBg(theme.accent, ui.dpf(18))
+            setPadding(ui.dp(16), ui.dp(9), ui.dp(16), ui.dp(9))
+            hyperPress(0.9f)
+            setOnClickListener { closeThen { createNewTab(HOME_INTERNAL_URL, isPrivate = false) } }
+        }
+        header.addView(titleTv)
+        header.addView(privateBtn)
+        header.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(ui.dp(8), 1) })
+        header.addView(newBtn)
+        sheet.addView(header)
 
-        tabs.forEachIndexed { idx, tab ->
-            val card = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                background = roundBg(if (tab.isPrivate) Color.parseColor("#1E1E1E") else Color.WHITE, 32f)
-                setPadding(32, 24, 24, 24)
-                layoutParams = LinearLayout.LayoutParams(
+        val listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val scroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(listBox)
+        }
+        sheet.addView(scroll)
+
+        fun renderTabs(animate: Boolean) {
+            listBox.removeAllViews()
+            titleTv.text = "Tabs (${tabs.size})"
+            tabs.forEachIndexed { idx, tab ->
+                val isActive = idx == activeIndex
+                val cardColor = if (tab.isPrivate) 0xFF1E1E1E.toInt() else theme.card
+                val textColor = if (tab.isPrivate) Color.WHITE else theme.text
+                val subColor = if (tab.isPrivate) 0xFF9AA0A6.toInt() else theme.sub
+
+                val card = LinearLayout(this)
+                card.orientation = LinearLayout.HORIZONTAL
+                card.gravity = Gravity.CENTER_VERTICAL
+                val cardBg = GradientDrawable()
+                cardBg.setColor(cardColor)
+                cardBg.cornerRadius = ui.dpf(20)
+                if (isActive) cardBg.setStroke(ui.dp(2), theme.accent)
+                card.background = cardBg
+                card.setPadding(ui.dp(12), ui.dp(12), ui.dp(6), ui.dp(12))
+                val cardLp = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = 16 }
-                setOnClickListener {
-                    dialog.dismiss()
-                    switchToTab(idx)
+                )
+                cardLp.bottomMargin = ui.dp(10)
+                card.layoutParams = cardLp
+
+                val isHome = isHomeUrl(tab.url)
+                val shownTitle = if (isHome) "Home" else tab.title
+                val hue = Math.abs(shownTitle.hashCode() % 360).toFloat()
+                val badge = TextView(this)
+                badge.text = if (isHome) "⌂" else (shownTitle.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "•")
+                badge.textSize = 17f
+                badge.setTypeface(null, Typeface.BOLD)
+                badge.setTextColor(Color.WHITE)
+                badge.gravity = Gravity.CENTER
+                badge.background = roundBg(Color.HSVToColor(floatArrayOf(hue, 0.6f, 0.92f)), ui.dpf(13))
+                val badgeLp = LinearLayout.LayoutParams(ui.dp(40), ui.dp(40))
+                badgeLp.marginEnd = ui.dp(12)
+                badge.layoutParams = badgeLp
+
+                val col = LinearLayout(this)
+                col.orientation = LinearLayout.VERTICAL
+                col.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                val tTitle = TextView(this)
+                tTitle.text = (if (tab.isPrivate) "🕶 " else "") + shownTitle
+                tTitle.textSize = 15f
+                tTitle.maxLines = 1
+                tTitle.ellipsize = android.text.TextUtils.TruncateAt.END
+                tTitle.setTypeface(null, Typeface.BOLD)
+                tTitle.setTextColor(textColor)
+                val tSub = TextView(this)
+                tSub.text = if (isHome) "Zero Browser" else (Uri.parse(tab.url).host ?: tab.url)
+                tSub.textSize = 12f
+                tSub.maxLines = 1
+                tSub.ellipsize = android.text.TextUtils.TruncateAt.END
+                tSub.setTextColor(subColor)
+                tSub.setPadding(0, ui.dp(2), 0, 0)
+                col.addView(tTitle)
+                col.addView(tSub)
+
+                val close = TextView(this)
+                close.text = "✕"
+                close.textSize = 16f
+                close.setTextColor(subColor)
+                close.gravity = Gravity.CENTER
+                close.layoutParams = LinearLayout.LayoutParams(ui.dp(44), ui.dp(44))
+                close.setOnClickListener {
+                    card.animate()
+                        .alpha(0f)
+                        .scaleX(0.9f)
+                        .scaleY(0.9f)
+                        .translationX(ui.dp(60).toFloat())
+                        .setDuration(200)
+                        .withEndAction {
+                            closeTab(idx)
+                            renderTabs(false)
+                        }
+                        .start()
+                }
+
+                card.addView(badge)
+                card.addView(col)
+                card.addView(close)
+                card.hyperPress(0.97f)
+                card.setOnClickListener { closeThen { switchToTab(idx) } }
+                listBox.addView(card)
+
+                if (animate && idx < 8) {
+                    card.alpha = 0f
+                    card.translationY = ui.dp(24).toFloat()
+                    card.animate()
+                        .alpha(1f)
+                        .translationY(0f)
+                        .setStartDelay(120L + idx * 45L)
+                        .setDuration(360)
+                        .setInterpolator(DecelerateInterpolator(2.2f))
+                        .start()
                 }
             }
-            val label = TextView(this).apply {
-                text = (if (tab.isPrivate) "🕶 " else "") + tab.title
-                textSize = 15f
-                maxLines = 1
-                setTypeface(null, if (idx == activeIndex) Typeface.BOLD else Typeface.NORMAL)
-                setTextColor(if (tab.isPrivate) Color.WHITE else Color.parseColor("#111111"))
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            }
-            val close = TextView(this).apply {
-                text = "✕"
-                textSize = 16f
-                setTextColor(Color.GRAY)
-                setPadding(24, 8, 12, 8)
-                setOnClickListener {
-                    dialog.dismiss()
-                    closeTab(idx)
-                }
-            }
-            card.addView(label)
-            card.addView(close)
-            container.addView(card)
+        }
+        renderTabs(true)
+
+        dialog.setContentView(sheet)
+        dialog.window?.apply {
+            setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            setGravity(Gravity.BOTTOM)
+            setDimAmount(0.4f)
+            attributes = attributes.apply { windowAnimations = 0 }
         }
 
-        dialog.setContentView(container)
-        dialog.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        sheet.translationY = ui.dp(480).toFloat()
         dialog.show()
+        sheet.animate()
+            .translationY(0f)
+            .setDuration(420)
+            .setInterpolator(DecelerateInterpolator(2.4f))
+            .start()
     }
 
     private fun authenticatePrivate(onSuccess: () -> Unit) {

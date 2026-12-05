@@ -376,6 +376,60 @@ class HyperUi(val ctx: Context, val theme: HyperTheme) {
         return row
     }
 
+    // Row for history: coloured letter badge, two text lines, and a delete button
+    fun historyRow(
+        letter: String,
+        hue: Int,
+        title: String,
+        subtitle: String,
+        onClick: () -> Unit,
+        onDelete: () -> Unit
+    ): LinearLayout {
+        val row = baseRow()
+
+        val badge = TextView(ctx)
+        badge.text = letter
+        badge.textSize = 16f
+        badge.setTypeface(null, Typeface.BOLD)
+        badge.setTextColor(Color.WHITE)
+        badge.gravity = Gravity.CENTER
+        val bg = GradientDrawable()
+        bg.setColor(Color.HSVToColor(floatArrayOf(hue.toFloat(), 0.6f, 0.92f)))
+        bg.cornerRadius = dpf(10)
+        badge.background = bg
+        val lp = LinearLayout.LayoutParams(dp(36), dp(36))
+        lp.marginEnd = dp(12)
+        badge.layoutParams = lp
+
+        val col = textColumn(title, subtitle)
+        for (i in 0 until col.childCount) {
+            val tv = col.getChildAt(i) as TextView
+            tv.maxLines = 1
+            tv.ellipsize = TextUtils.TruncateAt.END
+        }
+
+        val del = TextView(ctx)
+        del.text = "✕"
+        del.textSize = 15f
+        del.setTextColor(theme.sub)
+        del.setPadding(dp(14), dp(8), dp(4), dp(8))
+        del.setOnClickListener {
+            row.animate()
+                .alpha(0f)
+                .translationX(dp(80).toFloat())
+                .setDuration(180)
+                .withEndAction { onDelete() }
+                .start()
+        }
+
+        row.addView(badge)
+        row.addView(col)
+        row.addView(del)
+        row.setOnClickListener { onClick() }
+        row.hyperPress(0.985f)
+        return row
+    }
+
     // Everything slides up and fades in, one after another.
     fun animateIn(root: View, container: ViewGroup) {
         root.alpha = 0f
