@@ -81,6 +81,9 @@ class MainActivity : AppCompatActivity() {
     private var lastTouchTime = 0L
     private var lastBarToggleTime = 0L
     private var barsVisible = true
+    private var barsFraction = 1f
+    private var barsAnimator: android.animation.ValueAnimator? = null
+    private var keyboardOpen = false
 
     private var pullStartY = 0f
     private var isPullingRefresh = false
@@ -517,8 +520,20 @@ class MainActivity : AppCompatActivity() {
             val bars = wi.getInsets(WindowInsetsCompat.Type.systemBars())
             topBar.setPadding(0, bars.top, 0, 0)
             bottomBar.setPadding(ui.dp(8), ui.dp(6), ui.dp(8), ui.dp(6) + bars.bottom)
+
+            // When the keyboard is open, hide the bottom bar so it does not sit on the page
+            val imeNow = wi.isVisible(WindowInsetsCompat.Type.ime())
+            if (imeNow != keyboardOpen) {
+                keyboardOpen = imeNow
+                bottomBar.visibility = if (imeNow) View.GONE else View.VISIBLE
+                applyWebInsets()
+            }
             wi
         }
+
+        // Whenever a bar changes size, keep the web page exactly between the bars
+        topBar.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyWebInsets() }
+        bottomBar.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyWebInsets() }
 
         setContentView(root)
     }
@@ -901,6 +916,17 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // Keeps the web page between the top bar and the bottom bar,
+    // so nothing on the page is ever hidden behind a bar.
+    private fun applyWebInsets() {
+        if (!::webContainer.isInitialized || !::topBar.isInitialized || !::bottomBar.isInitialized) return
+        val top = (topBar.height * barsFraction).toInt()
+        val bottom = if (keyboardOpen) 0 else (bottomBar.height * barsFraction).toInt()
+        if (webContainer.paddingTop != top || webContainer.paddingBottom != bottom) {
+            webContainer.setPadding(0, top, 0, bottom)
+        }
+    }
+
     private fun setBarsVisible(show: Boolean, force: Boolean = false) {
         if (barsVisible == show) return
         val now = System.currentTimeMillis()
@@ -923,6 +949,18 @@ class MainActivity : AppCompatActivity() {
             .setDuration(200)
             .setInterpolator(interp)
             .start()
+
+        // Grow or shrink the page area together with the bars
+        barsAnimator?.cancel()
+        barsAnimator = android.animation.ValueAnimator.ofFloat(barsFraction, if (show) 1f else 0f).apply {
+            duration = 200
+            interpolator = interp
+            addUpdateListener {
+                barsFraction = it.animatedValue as Float
+                applyWebInsets()
+            }
+            start()
+        }
     }
 
     private fun resetPullIndicator() {
@@ -934,22 +972,6 @@ class MainActivity : AppCompatActivity() {
             .setDuration(180)
             .withEndAction { refreshPill.visibility = View.GONE }
             .start()
-    }
-
-    private fun injectSafeAreaPadding(view: WebView?) {
-        val density = resources.displayMetrics.density
-        val topDp = ((topBar.height / density).toInt()).coerceAtLeast(56)
-        val botDp = ((bottomBar.height / density).toInt()).coerceAtLeast(52)
-        val js = """
-            (function() {
-                if (document.getElementById('__zero_safe_pad')) return;
-                const st = document.createElement('style');
-                st.id = '__zero_safe_pad';
-                st.textContent = 'html { scroll-padding-top: ${topDp}px; } body { padding-top: ${topDp}px !important; padding-bottom: ${botDp}px !important; }';
-                (document.head || document.documentElement).appendChild(st);
-            })();
-        """.trimIndent()
-        view?.evaluateJavascript(js, null)
     }
 
     inner class ZeroHomeBridge(
@@ -1093,6 +1115,10 @@ class MainActivity : AppCompatActivity() {
             }
 
             setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
+                // Ignore the small scroll jumps caused by the page area resizing
+                if (scrollY > 16 && System.currentTimeMillis() - lastBarToggleTime < 450L) {
+                    return@setOnScrollChangeListener
+                }
                 val dy = scrollY - oldScrollY
                 if (scrollY <= 16) {
                     setBarsVisible(true, force = true)
@@ -1197,7 +1223,6 @@ class MainActivity : AppCompatActivity() {
                     val tab = tabs.find { it.webView == view }
                     if (view == currentTab()?.webView) updateNavButtons()
                     if (!isHomeUrl(tab?.url) && !isHomeUrl(pageUrl)) {
-                        injectSafeAreaPadding(view)
                         view?.evaluateJavascript(mediaSnifferHookJs, null)
                         if (adBlockOn) {
                             view?.evaluateJavascript(adBlock.earlyShieldJs, null)
@@ -1458,9 +1483,9 @@ class MainActivity : AppCompatActivity() {
     private fun buildHomeHtml(): String {
         val dark = HyperTheme.from(this).dark
         val hasWallpaper = homeBgCustomDataUrl.isNotEmpty()
-        val density = resources.displayMetrics.density
-        val topPad = maxOf((topBar.height / density).toInt(), 110) + 8
-        val botPad = maxOf((bottomBar.height / density).toInt(), 90) + 16
+        // The page now sits between the bars, so it only needs a small gap
+        val topPad = 16
+        val botPad = 24
 
         val bodyClass = (if (dark) "dark" else "light") + (if (hasWallpaper) " wp" else "")
         val bodyStyle = if (hasWallpaper) {
