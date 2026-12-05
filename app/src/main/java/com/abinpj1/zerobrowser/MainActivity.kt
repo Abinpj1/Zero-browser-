@@ -25,8 +25,6 @@ import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
-import androidx.webkit.WebViewCompat
-import androidx.webkit.WebViewFeature
 import androidx.core.view.WindowInsetsCompat
 import org.json.JSONArray
 import org.json.JSONObject
@@ -83,6 +81,9 @@ class MainActivity : AppCompatActivity() {
     private var lastTouchTime = 0L
     private var lastBarToggleTime = 0L
     private var barsVisible = true
+    private var barsFraction = 1f
+    private var barsAnimator: android.animation.ValueAnimator? = null
+    private var keyboardOpen = false
 
     private var pullStartY = 0f
     private var isPullingRefresh = false
@@ -126,123 +127,38 @@ class MainActivity : AppCompatActivity() {
         (function() {
             if (window.__zeroMediaHooked) return;
             window.__zeroMediaHooked = true;
-
-            var seen = {};
-            var staticExt = /\.(js|css|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|json|html?|ts|m4s|vtt|srt)(\?|$)/i;
-
-            var report = function(abs) {
+            const checkAndReport = (u) => {
                 try {
-                    if (!abs || abs.indexOf('http') !== 0 || seen[abs]) return;
-                    var l = abs.toLowerCase();
-                    if (l.indexOf('googlevideo.com') !== -1 || l.indexOf('youtube.com') !== -1) return;
-                    if (window.ZeroHome && window.ZeroHome.reportMedia) {
-                        seen[abs] = 1;
-                        window.ZeroHome.reportMedia(abs, location.href);
+                    if (!u || typeof u !== 'string') return;
+                    const abs = new URL(u, location.href).href;
+                    if (!abs.startsWith('http')) return;
+                    const l = abs.toLowerCase();
+                    if (l.includes('googlevideo.com') || l.includes('youtube.com')) return;
+                    if (l.includes('.m3u8') || l.includes('.mp4') || l.includes('.mpd') ||
+                        l.includes('/manifest') || l.includes('/master') || l.includes('/playlist')) {
+                        if (window.ZeroHome && window.ZeroHome.reportMedia) {
+                            window.ZeroHome.reportMedia(abs, location.href);
+                        }
                     }
                 } catch (e) {}
             };
-
-            var absolute = function(u) {
-                try {
-                    if (!u) return null;
-                    return new URL(String(u), location.href).href;
-                } catch (e) {
-                    return null;
-                }
-            };
-
-            var check = function(u) {
-                var abs = absolute(u);
-                if (!abs) return;
-                var l = abs.toLowerCase();
-                if (l.indexOf('.m3u8') !== -1 || l.indexOf('.mp4') !== -1 || l.indexOf('.mpd') !== -1 ||
-                    l.indexOf('/manifest') !== -1 || l.indexOf('/master') !== -1 || l.indexOf('/playlist') !== -1) {
-                    report(abs);
-                }
-            };
-
-            var isPlaylistType = function(ct) {
-                return /mpegurl|dash\+xml/i.test(ct || '');
-            };
-
-            // Looks at the first bytes of a response to find playlists that hide behind odd file names
-            var peek = function(res, abs) {
-                try {
-                    if (!res.body) return;
-                    var c = res.clone();
-                    if (!c.body || !c.body.getReader) return;
-                    var rd = c.body.getReader();
-                    rd.read().then(function(r) {
-                        try {
-                            if (r && r.value) {
-                                var s = '';
-                                var n = Math.min(7, r.value.length);
-                                for (var i = 0; i < n; i++) s += String.fromCharCode(r.value[i]);
-                                if (s === '#EXTM3U') report(abs);
-                            }
-                            rd.cancel();
-                        } catch (e) {}
-                    }).catch(function() {});
-                } catch (e) {}
-            };
-
-            var origFetch = window.fetch;
+            const origFetch = window.fetch;
             if (origFetch) {
                 window.fetch = function(input, init) {
-                    var abs = absolute(typeof input === 'string' ? input : (input && input.url));
-                    if (abs) check(abs);
-                    var p = origFetch.apply(this, arguments);
-                    try {
-                        p.then(function(res) {
-                            try {
-                                var ct = res.headers.get('content-type') || '';
-                                var finalUrl = res.url || abs;
-                                if (isPlaylistType(ct)) {
-                                    report(finalUrl);
-                                } else if (finalUrl && !staticExt.test(finalUrl) &&
-                                           (ct === '' || /text\/plain|octet-stream/i.test(ct))) {
-                                    peek(res, finalUrl);
-                                }
-                            } catch (e) {}
-                        }).catch(function() {});
-                    } catch (e) {}
-                    return p;
+                    checkAndReport(typeof input === 'string' ? input : (input && input.url));
+                    return origFetch.apply(this, arguments);
                 };
             }
-
-            var origOpen = XMLHttpRequest.prototype.open;
+            const origOpen = XMLHttpRequest.prototype.open;
             XMLHttpRequest.prototype.open = function(method, url) {
-                var self = this;
-                var abs = absolute(url);
-                if (abs) check(abs);
-                try {
-                    this.addEventListener('readystatechange', function() {
-                        try {
-                            if (self.readyState === 2) {
-                                if (isPlaylistType(self.getResponseHeader('content-type'))) report(abs);
-                            } else if (self.readyState === 4 && abs && !staticExt.test(abs) &&
-                                       (self.responseType === '' || self.responseType === 'text')) {
-                                var len = parseInt(self.getResponseHeader('content-length') || '0', 10);
-                                if (len < 2000000 && typeof self.responseText === 'string' &&
-                                    self.responseText.indexOf('#EXTM3U') === 0) {
-                                    report(abs);
-                                }
-                            }
-                        } catch (e) {}
-                    });
-                } catch (e) {}
+                checkAndReport(url);
                 return origOpen.apply(this, arguments);
             };
-
-            setInterval(function() {
-                try {
-                    if (document.hidden) return;
-                    var els = document.querySelectorAll('video, source');
-                    for (var i = 0; i < els.length; i++) {
-                        if (els[i].currentSrc) check(els[i].currentSrc);
-                        if (els[i].src) check(els[i].src);
-                    }
-                } catch (e) {}
+            setInterval(() => {
+                document.querySelectorAll('video, source').forEach(el => {
+                    if (el.currentSrc) checkAndReport(el.currentSrc);
+                    if (el.src) checkAndReport(el.src);
+                });
             }, 2000);
         })();
     """.trimIndent()
@@ -604,8 +520,20 @@ class MainActivity : AppCompatActivity() {
             val bars = wi.getInsets(WindowInsetsCompat.Type.systemBars())
             topBar.setPadding(0, bars.top, 0, 0)
             bottomBar.setPadding(ui.dp(8), ui.dp(6), ui.dp(8), ui.dp(6) + bars.bottom)
+
+            // When the keyboard is open, hide the bottom bar so it does not sit on the page
+            val imeNow = wi.isVisible(WindowInsetsCompat.Type.ime())
+            if (imeNow != keyboardOpen) {
+                keyboardOpen = imeNow
+                bottomBar.visibility = if (imeNow) View.GONE else View.VISIBLE
+                applyWebInsets()
+            }
             wi
         }
+
+        // Whenever a bar changes size, keep the web page exactly between the bars
+        topBar.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyWebInsets() }
+        bottomBar.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyWebInsets() }
 
         setContentView(root)
     }
@@ -835,119 +763,91 @@ class MainActivity : AppCompatActivity() {
         val items = videoSniffer.getMediaForTab(tab.id)
         if (items.isEmpty()) return
 
-        val theme = HyperTheme.from(this)
-        val ui = HyperUi(this, theme)
         val dialog = Dialog(this)
-        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
-
-        val r = ui.dpf(28)
-        val sheet = LinearLayout(this).apply {
+        val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            val bg = GradientDrawable()
-            bg.setColor(theme.bg)
-            bg.cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
-            background = bg
-            setPadding(ui.dp(16), ui.dp(10), ui.dp(16), ui.dp(24))
-        }
-
-        val handleLp = LinearLayout.LayoutParams(ui.dp(40), ui.dp(4))
-        handleLp.gravity = Gravity.CENTER_HORIZONTAL
-        handleLp.bottomMargin = ui.dp(14)
-        sheet.addView(View(this).apply {
-            background = roundBg(theme.trackOff, ui.dpf(2))
-            layoutParams = handleLp
-        })
-
-        fun closeThen(after: () -> Unit) {
-            sheet.animate()
-                .translationY(ui.dp(480).toFloat())
-                .setDuration(220)
-                .setInterpolator(android.view.animation.AccelerateInterpolator())
-                .withEndAction {
-                    dialog.dismiss()
-                    after()
-                }
-                .start()
+            background = roundBg(Color.parseColor("#F2F4F7"), 44f)
+            setPadding(36, 36, 36, 36)
         }
 
         val headerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(ui.dp(4), 0, 0, ui.dp(14))
+            setPadding(0, 0, 0, 20)
         }
         val heading = TextView(this).apply {
-            text = "Detected streams (${items.size})"
-            textSize = 20f
+            text = "Detected Streams (${items.size})"
+            textSize = 18f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(theme.text)
+            setTextColor(Color.parseColor("#111111"))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         val downloadsShortcut = TextView(this).apply {
             text = "Downloads ›"
             textSize = 13f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(theme.accent)
-            background = roundBg((theme.accent and 0x00FFFFFF) or 0x24000000, ui.dpf(16))
-            setPadding(ui.dp(14), ui.dp(8), ui.dp(14), ui.dp(8))
-            hyperPress(0.9f)
-            setOnClickListener { closeThen { openDownloadsScreen() } }
+            setTextColor(Color.parseColor("#24C16B"))
+            setPadding(16, 8, 8, 8)
+            setOnClickListener {
+                dialog.dismiss()
+                openDownloadsScreen()
+            }
         }
         headerRow.addView(heading)
         headerRow.addView(downloadsShortcut)
-        sheet.addView(headerRow)
+        container.addView(headerRow)
 
         val scroll = ScrollView(this).apply {
-            isVerticalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                (resources.displayMetrics.heightPixels * 0.5f).toInt()
+                (resources.displayMetrics.heightPixels * 0.55f).toInt()
             )
         }
-        val listCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val listCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
 
-        val playColor = if (theme.dark) 0xFF2C2C2E.toInt() else 0xFF181C24.toInt()
+        items.forEach { media ->
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = roundBg(Color.WHITE, 32f)
+                setPadding(28, 22, 28, 22)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = 16 }
+            }
 
-        items.forEachIndexed { idx, media ->
-            val card = LinearLayout(this)
-            card.orientation = LinearLayout.VERTICAL
-            card.background = roundBg(theme.card, ui.dpf(20))
-            card.setPadding(ui.dp(16), ui.dp(14), ui.dp(16), ui.dp(14))
-            val cardLp = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-            cardLp.bottomMargin = ui.dp(10)
-            card.layoutParams = cardLp
+            val titleTv = TextView(this).apply {
+                text = media.title
+                textSize = 14f
+                maxLines = 2
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor("#141414"))
+            }
 
-            val titleTv = TextView(this)
-            titleTv.text = "🎬  " + media.title
-            titleTv.textSize = 14.5f
-            titleTv.maxLines = 2
-            titleTv.ellipsize = android.text.TextUtils.TruncateAt.END
-            titleTv.setTypeface(null, Typeface.BOLD)
-            titleTv.setTextColor(theme.text)
+            val urlPreview = TextView(this).apply {
+                text = media.url.take(56)
+                textSize = 11f
+                maxLines = 1
+                setTextColor(Color.parseColor("#7A808A"))
+                setPadding(0, 4, 0, 14)
+            }
 
-            val urlPreview = TextView(this)
-            urlPreview.text = media.url.take(56)
-            urlPreview.textSize = 11.5f
-            urlPreview.maxLines = 1
-            urlPreview.setTextColor(theme.sub)
-            urlPreview.setPadding(0, ui.dp(4), 0, ui.dp(12))
+            val btnRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.END
+            }
 
-            val btnRow = LinearLayout(this)
-            btnRow.orientation = LinearLayout.HORIZONTAL
-            btnRow.gravity = Gravity.END
-
-            val playBtn = TextView(this)
-            playBtn.text = "▶ Play (2×)"
-            playBtn.textSize = 13f
-            playBtn.setTypeface(null, Typeface.BOLD)
-            playBtn.setTextColor(Color.WHITE)
-            playBtn.background = roundBg(playColor, ui.dpf(18))
-            playBtn.setPadding(ui.dp(16), ui.dp(9), ui.dp(16), ui.dp(9))
-            playBtn.hyperPress(0.9f)
-            playBtn.setOnClickListener {
-                closeThen {
+            val playBtn = TextView(this).apply {
+                text = "▶ Play (2×)"
+                textSize = 13f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.WHITE)
+                background = roundBg(Color.parseColor("#181C24"), 24f)
+                setPadding(28, 14, 28, 14)
+                setOnClickListener {
+                    dialog.dismiss()
                     BuiltInVideoPlayerDialog(
                         activity = this@MainActivity,
                         title = media.title,
@@ -962,22 +862,21 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            val dlBtn = TextView(this)
-            dlBtn.text = "⬇ Download"
-            dlBtn.textSize = 13f
-            dlBtn.setTypeface(null, Typeface.BOLD)
-            dlBtn.setTextColor(Color.WHITE)
-            dlBtn.background = roundBg(theme.green, ui.dpf(18))
-            dlBtn.setPadding(ui.dp(16), ui.dp(9), ui.dp(16), ui.dp(9))
-            val dlLp = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-            dlLp.leftMargin = ui.dp(10)
-            dlBtn.layoutParams = dlLp
-            dlBtn.hyperPress(0.9f)
-            dlBtn.setOnClickListener {
-                closeThen { downloadHelper.startVideoStreamDownload(media) }
+            val dlBtn = TextView(this).apply {
+                text = "⬇ Download"
+                textSize = 13f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.WHITE)
+                background = roundBg(Color.parseColor("#24C16B"), 24f)
+                setPadding(28, 14, 28, 14)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { leftMargin = 14 }
+                setOnClickListener {
+                    dialog.dismiss()
+                    downloadHelper.startVideoStreamDownload(media)
+                }
             }
 
             btnRow.addView(playBtn)
@@ -986,39 +885,14 @@ class MainActivity : AppCompatActivity() {
             card.addView(urlPreview)
             card.addView(btnRow)
             listCol.addView(card)
-
-            if (idx < 6) {
-                card.alpha = 0f
-                card.translationY = ui.dp(24).toFloat()
-                card.animate()
-                    .alpha(1f)
-                    .translationY(0f)
-                    .setStartDelay(120L + idx * 45L)
-                    .setDuration(360)
-                    .setInterpolator(DecelerateInterpolator(2.2f))
-                    .start()
-            }
         }
 
         scroll.addView(listCol)
-        sheet.addView(scroll)
+        container.addView(scroll)
 
-        dialog.setContentView(sheet)
-        dialog.window?.apply {
-            setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
-            setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            setGravity(Gravity.BOTTOM)
-            setDimAmount(0.4f)
-            attributes = attributes.apply { windowAnimations = 0 }
-        }
-
-        sheet.translationY = ui.dp(480).toFloat()
+        dialog.setContentView(container)
+        dialog.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         dialog.show()
-        sheet.animate()
-            .translationY(0f)
-            .setDuration(420)
-            .setInterpolator(DecelerateInterpolator(2.4f))
-            .start()
     }
 
     private fun openDownloadsScreen() {
@@ -1042,20 +916,23 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // Keeps the web page between the top bar and the bottom bar,
+    // so nothing on the page is ever hidden behind a bar.
+    private fun applyWebInsets() {
+        if (!::webContainer.isInitialized || !::topBar.isInitialized || !::bottomBar.isInitialized) return
+        val top = (topBar.height * barsFraction).toInt()
+        val bottom = if (keyboardOpen) 0 else (bottomBar.height * barsFraction).toInt()
+        if (webContainer.paddingTop != top || webContainer.paddingBottom != bottom) {
+            webContainer.setPadding(0, top, 0, bottom)
+        }
+    }
+
     private fun setBarsVisible(show: Boolean, force: Boolean = false) {
         if (barsVisible == show) return
         val now = System.currentTimeMillis()
         if (!force && now - lastBarToggleTime < 260L) return
         lastBarToggleTime = now
         barsVisible = show
-
-        val density = resources.displayMetrics.density
-        val tDp = if (show) ((topBar.height / density).toInt()).coerceAtLeast(56) else 0
-        val bDp = if (show) ((bottomBar.height / density).toInt()).coerceAtLeast(52) else 0
-        currentTab()?.webView?.evaluateJavascript(
-            "window.__zeroOffset && window.__zeroOffset($tDp, $bDp);",
-            null
-        )
 
         val topTarget = if (show) 0f else -topBar.height.toFloat()
         val bottomTarget = if (show) 0f else bottomBar.height.toFloat()
@@ -1072,6 +949,18 @@ class MainActivity : AppCompatActivity() {
             .setDuration(200)
             .setInterpolator(interp)
             .start()
+
+        // Grow or shrink the page area together with the bars
+        barsAnimator?.cancel()
+        barsAnimator = android.animation.ValueAnimator.ofFloat(barsFraction, if (show) 1f else 0f).apply {
+            duration = 200
+            interpolator = interp
+            addUpdateListener {
+                barsFraction = it.animatedValue as Float
+                applyWebInsets()
+            }
+            start()
+        }
     }
 
     private fun resetPullIndicator() {
@@ -1083,111 +972,6 @@ class MainActivity : AppCompatActivity() {
             .setDuration(180)
             .withEndAction { refreshPill.visibility = View.GONE }
             .start()
-    }
-
-    private fun injectSafeAreaPadding(view: WebView?) {
-        val density = resources.displayMetrics.density
-        val topDp = ((topBar.height / density).toInt()).coerceAtLeast(56)
-        val botDp = ((bottomBar.height / density).toInt()).coerceAtLeast(52)
-        val js = """
-            (function() {
-                if (document.getElementById('__zero_safe_pad')) return;
-                const st = document.createElement('style');
-                st.id = '__zero_safe_pad';
-                st.textContent = 'html { scroll-padding-top: ${topDp}px; } body { padding-top: ${topDp}px !important; padding-bottom: ${botDp}px !important; }';
-                (document.head || document.documentElement).appendChild(st);
-            })();
-        """.trimIndent()
-        view?.evaluateJavascript(js, null)
-
-        // Pages like YouTube and Google keep their search header "fixed" at the very top.
-        // Our top bar covers that spot, so this moves such headers down below the bar
-        // (and fixed bottom menus up above the bottom bar).
-        val fixJs = """
-            (function() {
-                if (window.__zeroFixInstalled) {
-                    if (window.__zeroOffset) window.__zeroOffset(${topDp}, ${botDp});
-                    return;
-                }
-                window.__zeroFixInstalled = true;
-                var fullTop = ${topDp};
-                var fullBot = ${botDp};
-                var curTop = fullTop;
-                var curBot = fullBot;
-                var adjusted = [];
-                var px = function(v) { var n = parseFloat(v); return isNaN(n) ? null : n; };
-
-                var applyOffset = function(e) {
-                    if (e.__zt !== undefined) e.style.setProperty('top', (e.__zt + curTop) + 'px', 'important');
-                    if (e.__zb !== undefined) e.style.setProperty('bottom', (e.__zb + curBot) + 'px', 'important');
-                };
-
-                var consider = function(e, atTop) {
-                    var steps = 0;
-                    while (e && e !== document.body && e !== document.documentElement && steps < 12) {
-                        steps++;
-                        var cs = getComputedStyle(e);
-                        if (cs.position === 'fixed' || cs.position === 'sticky') {
-                            var r = e.getBoundingClientRect();
-                            if (r.height < window.innerHeight * 0.4 && r.width > window.innerWidth * 0.3) {
-                                if (atTop) {
-                                    var t = px(cs.top);
-                                    if (t !== null && t < fullTop - 4 && e.__zt === undefined) {
-                                        e.__zt = t;
-                                        adjusted.push(e);
-                                        applyOffset(e);
-                                    }
-                                } else {
-                                    var b = px(cs.bottom);
-                                    if (b !== null && b < fullBot - 4 && e.__zb === undefined) {
-                                        e.__zb = b;
-                                        adjusted.push(e);
-                                        applyOffset(e);
-                                    }
-                                }
-                            }
-                            return;
-                        }
-                        e = e.parentElement;
-                    }
-                };
-
-                var scan = function() {
-                    try {
-                        var xs = [0.2, 0.5, 0.8];
-                        var topYs = [8, Math.max(12, fullTop * 0.5)];
-                        for (var i = 0; i < xs.length; i++) {
-                            var x = window.innerWidth * xs[i];
-                            for (var a = 0; a < topYs.length; a++) {
-                                var els = document.elementsFromPoint(x, topYs[a]);
-                                for (var j = 0; j < els.length; j++) consider(els[j], true);
-                            }
-                            var els2 = document.elementsFromPoint(x, window.innerHeight - 8);
-                            for (var k = 0; k < els2.length; k++) consider(els2[k], false);
-                        }
-                    } catch (e) {}
-                };
-
-                var timer = null;
-                var schedule = function(ms) {
-                    clearTimeout(timer);
-                    timer = setTimeout(scan, ms);
-                };
-                window.addEventListener('scroll', function() { schedule(250); }, { passive: true });
-                try {
-                    new MutationObserver(function() { schedule(400); })
-                        .observe(document.documentElement, { childList: true, subtree: true });
-                } catch (e) {}
-                [0, 500, 1500, 3500].forEach(function(ms) { setTimeout(scan, ms); });
-
-                window.__zeroOffset = function(t, b) {
-                    curTop = t;
-                    curBot = b;
-                    for (var i = 0; i < adjusted.length; i++) applyOffset(adjusted[i]);
-                };
-            })();
-        """.trimIndent()
-        view?.evaluateJavascript(fixJs, null)
     }
 
     inner class ZeroHomeBridge(
@@ -1265,11 +1049,6 @@ class MainActivity : AppCompatActivity() {
             val defaultUa = settings.userAgentString
             addJavascriptInterface(ZeroHomeBridge(tabId, defaultUa), "ZeroHome")
 
-            // Hook that also runs inside video iframes, so streams are always found
-            if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-                WebViewCompat.addDocumentStartJavaScript(this, mediaSnifferHookJs, setOf("*"))
-            }
-
             setDownloadListener { dlUrl, userAgent, contentDisposition, mimeType, _ ->
                 val cookie = try {
                     CookieManager.getInstance().getCookie(dlUrl)
@@ -1336,6 +1115,10 @@ class MainActivity : AppCompatActivity() {
             }
 
             setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
+                // Ignore the small scroll jumps caused by the page area resizing
+                if (scrollY > 16 && System.currentTimeMillis() - lastBarToggleTime < 450L) {
+                    return@setOnScrollChangeListener
+                }
                 val dy = scrollY - oldScrollY
                 if (scrollY <= 16) {
                     setBarsVisible(true, force = true)
@@ -1440,7 +1223,6 @@ class MainActivity : AppCompatActivity() {
                     val tab = tabs.find { it.webView == view }
                     if (view == currentTab()?.webView) updateNavButtons()
                     if (!isHomeUrl(tab?.url) && !isHomeUrl(pageUrl)) {
-                        injectSafeAreaPadding(view)
                         view?.evaluateJavascript(mediaSnifferHookJs, null)
                         if (adBlockOn) {
                             view?.evaluateJavascript(adBlock.earlyShieldJs, null)
@@ -1701,9 +1483,9 @@ class MainActivity : AppCompatActivity() {
     private fun buildHomeHtml(): String {
         val dark = HyperTheme.from(this).dark
         val hasWallpaper = homeBgCustomDataUrl.isNotEmpty()
-        val density = resources.displayMetrics.density
-        val topPad = maxOf((topBar.height / density).toInt(), 110) + 8
-        val botPad = maxOf((bottomBar.height / density).toInt(), 90) + 16
+        // The page now sits between the bars, so it only needs a small gap
+        val topPad = 16
+        val botPad = 24
 
         val bodyClass = (if (dark) "dark" else "light") + (if (hasWallpaper) " wp" else "")
         val bodyStyle = if (hasWallpaper) {
