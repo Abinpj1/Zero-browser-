@@ -81,9 +81,6 @@ class MainActivity : AppCompatActivity() {
     private var lastTouchTime = 0L
     private var lastBarToggleTime = 0L
     private var barsVisible = true
-    private var barsFraction = 1f
-    private var barsAnimator: android.animation.ValueAnimator? = null
-    private var keyboardOpen = false
 
     private var pullStartY = 0f
     private var isPullingRefresh = false
@@ -520,20 +517,8 @@ class MainActivity : AppCompatActivity() {
             val bars = wi.getInsets(WindowInsetsCompat.Type.systemBars())
             topBar.setPadding(0, bars.top, 0, 0)
             bottomBar.setPadding(ui.dp(8), ui.dp(6), ui.dp(8), ui.dp(6) + bars.bottom)
-
-            // When the keyboard is open, hide the bottom bar so it does not sit on the page
-            val imeNow = wi.isVisible(WindowInsetsCompat.Type.ime())
-            if (imeNow != keyboardOpen) {
-                keyboardOpen = imeNow
-                bottomBar.visibility = if (imeNow) View.GONE else View.VISIBLE
-                applyWebInsets()
-            }
             wi
         }
-
-        // Whenever a bar changes size, keep the web page exactly between the bars
-        topBar.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyWebInsets() }
-        bottomBar.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyWebInsets() }
 
         setContentView(root)
     }
@@ -763,91 +748,119 @@ class MainActivity : AppCompatActivity() {
         val items = videoSniffer.getMediaForTab(tab.id)
         if (items.isEmpty()) return
 
+        val theme = HyperTheme.from(this)
+        val ui = HyperUi(this, theme)
         val dialog = Dialog(this)
-        val container = LinearLayout(this).apply {
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+
+        val r = ui.dpf(28)
+        val sheet = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundBg(Color.parseColor("#F2F4F7"), 44f)
-            setPadding(36, 36, 36, 36)
+            val bg = GradientDrawable()
+            bg.setColor(theme.bg)
+            bg.cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
+            background = bg
+            setPadding(ui.dp(16), ui.dp(10), ui.dp(16), ui.dp(24))
+        }
+
+        val handleLp = LinearLayout.LayoutParams(ui.dp(40), ui.dp(4))
+        handleLp.gravity = Gravity.CENTER_HORIZONTAL
+        handleLp.bottomMargin = ui.dp(14)
+        sheet.addView(View(this).apply {
+            background = roundBg(theme.trackOff, ui.dpf(2))
+            layoutParams = handleLp
+        })
+
+        fun closeThen(after: () -> Unit) {
+            sheet.animate()
+                .translationY(ui.dp(480).toFloat())
+                .setDuration(220)
+                .setInterpolator(android.view.animation.AccelerateInterpolator())
+                .withEndAction {
+                    dialog.dismiss()
+                    after()
+                }
+                .start()
         }
 
         val headerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, 20)
+            setPadding(ui.dp(4), 0, 0, ui.dp(14))
         }
         val heading = TextView(this).apply {
-            text = "Detected Streams (${items.size})"
-            textSize = 18f
+            text = "Detected streams (${items.size})"
+            textSize = 20f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#111111"))
+            setTextColor(theme.text)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         val downloadsShortcut = TextView(this).apply {
             text = "Downloads ›"
             textSize = 13f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#24C16B"))
-            setPadding(16, 8, 8, 8)
-            setOnClickListener {
-                dialog.dismiss()
-                openDownloadsScreen()
-            }
+            setTextColor(theme.accent)
+            background = roundBg((theme.accent and 0x00FFFFFF) or 0x24000000, ui.dpf(16))
+            setPadding(ui.dp(14), ui.dp(8), ui.dp(14), ui.dp(8))
+            hyperPress(0.9f)
+            setOnClickListener { closeThen { openDownloadsScreen() } }
         }
         headerRow.addView(heading)
         headerRow.addView(downloadsShortcut)
-        container.addView(headerRow)
+        sheet.addView(headerRow)
 
         val scroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                (resources.displayMetrics.heightPixels * 0.55f).toInt()
+                (resources.displayMetrics.heightPixels * 0.5f).toInt()
             )
         }
-        val listCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
+        val listCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
-        items.forEach { media ->
-            val card = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                background = roundBg(Color.WHITE, 32f)
-                setPadding(28, 22, 28, 22)
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = 16 }
-            }
+        val playColor = if (theme.dark) 0xFF2C2C2E.toInt() else 0xFF181C24.toInt()
 
-            val titleTv = TextView(this).apply {
-                text = media.title
-                textSize = 14f
-                maxLines = 2
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor("#141414"))
-            }
+        items.forEachIndexed { idx, media ->
+            val card = LinearLayout(this)
+            card.orientation = LinearLayout.VERTICAL
+            card.background = roundBg(theme.card, ui.dpf(20))
+            card.setPadding(ui.dp(16), ui.dp(14), ui.dp(16), ui.dp(14))
+            val cardLp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            cardLp.bottomMargin = ui.dp(10)
+            card.layoutParams = cardLp
 
-            val urlPreview = TextView(this).apply {
-                text = media.url.take(56)
-                textSize = 11f
-                maxLines = 1
-                setTextColor(Color.parseColor("#7A808A"))
-                setPadding(0, 4, 0, 14)
-            }
+            val titleTv = TextView(this)
+            titleTv.text = "🎬  " + media.title
+            titleTv.textSize = 14.5f
+            titleTv.maxLines = 2
+            titleTv.ellipsize = android.text.TextUtils.TruncateAt.END
+            titleTv.setTypeface(null, Typeface.BOLD)
+            titleTv.setTextColor(theme.text)
 
-            val btnRow = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.END
-            }
+            val urlPreview = TextView(this)
+            urlPreview.text = media.url.take(56)
+            urlPreview.textSize = 11.5f
+            urlPreview.maxLines = 1
+            urlPreview.setTextColor(theme.sub)
+            urlPreview.setPadding(0, ui.dp(4), 0, ui.dp(12))
 
-            val playBtn = TextView(this).apply {
-                text = "▶ Play (2×)"
-                textSize = 13f
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.WHITE)
-                background = roundBg(Color.parseColor("#181C24"), 24f)
-                setPadding(28, 14, 28, 14)
-                setOnClickListener {
-                    dialog.dismiss()
+            val btnRow = LinearLayout(this)
+            btnRow.orientation = LinearLayout.HORIZONTAL
+            btnRow.gravity = Gravity.END
+
+            val playBtn = TextView(this)
+            playBtn.text = "▶ Play (2×)"
+            playBtn.textSize = 13f
+            playBtn.setTypeface(null, Typeface.BOLD)
+            playBtn.setTextColor(Color.WHITE)
+            playBtn.background = roundBg(playColor, ui.dpf(18))
+            playBtn.setPadding(ui.dp(16), ui.dp(9), ui.dp(16), ui.dp(9))
+            playBtn.hyperPress(0.9f)
+            playBtn.setOnClickListener {
+                closeThen {
                     BuiltInVideoPlayerDialog(
                         activity = this@MainActivity,
                         title = media.title,
@@ -862,21 +875,22 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            val dlBtn = TextView(this).apply {
-                text = "⬇ Download"
-                textSize = 13f
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.WHITE)
-                background = roundBg(Color.parseColor("#24C16B"), 24f)
-                setPadding(28, 14, 28, 14)
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { leftMargin = 14 }
-                setOnClickListener {
-                    dialog.dismiss()
-                    downloadHelper.startVideoStreamDownload(media)
-                }
+            val dlBtn = TextView(this)
+            dlBtn.text = "⬇ Download"
+            dlBtn.textSize = 13f
+            dlBtn.setTypeface(null, Typeface.BOLD)
+            dlBtn.setTextColor(Color.WHITE)
+            dlBtn.background = roundBg(theme.green, ui.dpf(18))
+            dlBtn.setPadding(ui.dp(16), ui.dp(9), ui.dp(16), ui.dp(9))
+            val dlLp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            dlLp.leftMargin = ui.dp(10)
+            dlBtn.layoutParams = dlLp
+            dlBtn.hyperPress(0.9f)
+            dlBtn.setOnClickListener {
+                closeThen { downloadHelper.startVideoStreamDownload(media) }
             }
 
             btnRow.addView(playBtn)
@@ -885,14 +899,39 @@ class MainActivity : AppCompatActivity() {
             card.addView(urlPreview)
             card.addView(btnRow)
             listCol.addView(card)
+
+            if (idx < 6) {
+                card.alpha = 0f
+                card.translationY = ui.dp(24).toFloat()
+                card.animate()
+                    .alpha(1f)
+                    .translationY(0f)
+                    .setStartDelay(120L + idx * 45L)
+                    .setDuration(360)
+                    .setInterpolator(DecelerateInterpolator(2.2f))
+                    .start()
+            }
         }
 
         scroll.addView(listCol)
-        container.addView(scroll)
+        sheet.addView(scroll)
 
-        dialog.setContentView(container)
-        dialog.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        dialog.setContentView(sheet)
+        dialog.window?.apply {
+            setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            setGravity(Gravity.BOTTOM)
+            setDimAmount(0.4f)
+            attributes = attributes.apply { windowAnimations = 0 }
+        }
+
+        sheet.translationY = ui.dp(480).toFloat()
         dialog.show()
+        sheet.animate()
+            .translationY(0f)
+            .setDuration(420)
+            .setInterpolator(DecelerateInterpolator(2.4f))
+            .start()
     }
 
     private fun openDownloadsScreen() {
@@ -913,17 +952,6 @@ class MainActivity : AppCompatActivity() {
                     .setInterpolator(OvershootInterpolator(2.2f)).start()
                 action()
             }.start()
-        }
-    }
-
-    // Keeps the web page between the top bar and the bottom bar,
-    // so nothing on the page is ever hidden behind a bar.
-    private fun applyWebInsets() {
-        if (!::webContainer.isInitialized || !::topBar.isInitialized || !::bottomBar.isInitialized) return
-        val top = (topBar.height * barsFraction).toInt()
-        val bottom = if (keyboardOpen) 0 else (bottomBar.height * barsFraction).toInt()
-        if (webContainer.paddingTop != top || webContainer.paddingBottom != bottom) {
-            webContainer.setPadding(0, top, 0, bottom)
         }
     }
 
@@ -949,18 +977,6 @@ class MainActivity : AppCompatActivity() {
             .setDuration(200)
             .setInterpolator(interp)
             .start()
-
-        // Grow or shrink the page area together with the bars
-        barsAnimator?.cancel()
-        barsAnimator = android.animation.ValueAnimator.ofFloat(barsFraction, if (show) 1f else 0f).apply {
-            duration = 200
-            interpolator = interp
-            addUpdateListener {
-                barsFraction = it.animatedValue as Float
-                applyWebInsets()
-            }
-            start()
-        }
     }
 
     private fun resetPullIndicator() {
@@ -972,6 +988,22 @@ class MainActivity : AppCompatActivity() {
             .setDuration(180)
             .withEndAction { refreshPill.visibility = View.GONE }
             .start()
+    }
+
+    private fun injectSafeAreaPadding(view: WebView?) {
+        val density = resources.displayMetrics.density
+        val topDp = ((topBar.height / density).toInt()).coerceAtLeast(56)
+        val botDp = ((bottomBar.height / density).toInt()).coerceAtLeast(52)
+        val js = """
+            (function() {
+                if (document.getElementById('__zero_safe_pad')) return;
+                const st = document.createElement('style');
+                st.id = '__zero_safe_pad';
+                st.textContent = 'html { scroll-padding-top: ${topDp}px; } body { padding-top: ${topDp}px !important; padding-bottom: ${botDp}px !important; }';
+                (document.head || document.documentElement).appendChild(st);
+            })();
+        """.trimIndent()
+        view?.evaluateJavascript(js, null)
     }
 
     inner class ZeroHomeBridge(
@@ -1115,10 +1147,6 @@ class MainActivity : AppCompatActivity() {
             }
 
             setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
-                // Ignore the small scroll jumps caused by the page area resizing
-                if (scrollY > 16 && System.currentTimeMillis() - lastBarToggleTime < 450L) {
-                    return@setOnScrollChangeListener
-                }
                 val dy = scrollY - oldScrollY
                 if (scrollY <= 16) {
                     setBarsVisible(true, force = true)
@@ -1223,6 +1251,7 @@ class MainActivity : AppCompatActivity() {
                     val tab = tabs.find { it.webView == view }
                     if (view == currentTab()?.webView) updateNavButtons()
                     if (!isHomeUrl(tab?.url) && !isHomeUrl(pageUrl)) {
+                        injectSafeAreaPadding(view)
                         view?.evaluateJavascript(mediaSnifferHookJs, null)
                         if (adBlockOn) {
                             view?.evaluateJavascript(adBlock.earlyShieldJs, null)
@@ -1483,9 +1512,9 @@ class MainActivity : AppCompatActivity() {
     private fun buildHomeHtml(): String {
         val dark = HyperTheme.from(this).dark
         val hasWallpaper = homeBgCustomDataUrl.isNotEmpty()
-        // The page now sits between the bars, so it only needs a small gap
-        val topPad = 16
-        val botPad = 24
+        val density = resources.displayMetrics.density
+        val topPad = maxOf((topBar.height / density).toInt(), 110) + 8
+        val botPad = maxOf((bottomBar.height / density).toInt(), 90) + 16
 
         val bodyClass = (if (dark) "dark" else "light") + (if (hasWallpaper) " wp" else "")
         val bodyStyle = if (hasWallpaper) {

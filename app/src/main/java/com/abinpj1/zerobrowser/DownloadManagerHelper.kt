@@ -16,6 +16,9 @@ import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
 import android.view.View
+import android.view.KeyEvent
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
 import android.view.animation.AccelerateDecelerateInterpolator
 import android.view.animation.LinearInterpolator
 import android.webkit.MimeTypeMap
@@ -399,345 +402,384 @@ class DownloadManagerHelper(private val context: Context) {
 
     // --- Unified Dual-Section Downloads Dialog with Custom Animations ---
     fun openDownloadsDialog(onPlayLocalVideo: (DownloadRecord) -> Unit) {
-        val dialog = Dialog(context, android.R.style.Theme_DeviceDefault_Light_NoActionBar_Fullscreen)
+        val theme = HyperTheme.from(context)
+        val ui = HyperUi(context, theme)
+        val dialog = Dialog(
+            context,
+            if (theme.dark) android.R.style.Theme_DeviceDefault_NoActionBar_Fullscreen
+            else android.R.style.Theme_DeviceDefault_Light_NoActionBar_Fullscreen
+        )
+        dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(theme.bg))
+
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#F2F4F7"))
-            setPadding(40, 36, 40, 36)
+            setBackgroundColor(theme.bg)
+            setPadding(ui.dp(16), ui.dp(12), ui.dp(16), 0)
         }
+        root.setOnApplyWindowInsetsListener { v, insets ->
+            v.setPadding(ui.dp(16), ui.dp(12) + insets.systemWindowInsetTop, ui.dp(16), insets.systemWindowInsetBottom)
+            insets
+        }
+        val closeDownloads = { ui.animateOut(root) { dialog.dismiss() } }
 
         // Header
         val header = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, 24)
+            setPadding(0, 0, 0, ui.dp(14))
         }
         val backBtn = TextView(context).apply {
             text = "‹"
-            textSize = 24f
+            textSize = 26f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#111111"))
+            setTextColor(theme.text)
             gravity = Gravity.CENTER
-            background = roundBg(Color.WHITE, 45f)
-            layoutParams = LinearLayout.LayoutParams(96, 96)
-            setOnClickListener { dialog.dismiss() }
+            background = roundBg(theme.card, ui.dpf(22))
+            layoutParams = LinearLayout.LayoutParams(ui.dp(44), ui.dp(44))
+            hyperPress(0.88f)
+            setOnClickListener { closeDownloads() }
         }
         val titleTv = TextView(context).apply {
             text = "Downloads"
-            textSize = 19f
+            textSize = 24f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#111111"))
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setTextColor(theme.text)
+            setPadding(ui.dp(14), 0, 0, 0)
         }
-        val spacer = View(context).apply { layoutParams = LinearLayout.LayoutParams(96, 96) }
         header.addView(backBtn)
         header.addView(titleTv)
-        header.addView(spacer)
         root.addView(header)
 
-        // Dual Segmented Switcher Pill
+        // Segmented switcher with a sliding blue indicator
         var selectedTab = Category.VIDEO
-        val tabBar = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            background = roundBg(Color.WHITE, 36f)
-            setPadding(10, 10, 10, 10)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = 24 }
+        val segmentLp = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        )
+        segmentLp.bottomMargin = ui.dp(14)
+        val segment = FrameLayout(context).apply {
+            background = roundBg(theme.card, ui.dpf(22))
+            setPadding(ui.dp(4), ui.dp(4), ui.dp(4), ui.dp(4))
+            layoutParams = segmentLp
         }
+        val indicator = View(context).apply {
+            background = roundBg(theme.accent, ui.dpf(18))
+        }
+        segment.addView(indicator, FrameLayout.LayoutParams(0, ui.dp(40)))
 
-        val videoTabBtn = TextView(context).apply {
-            text = "🎬 Videos & Streams"
-            textSize = 14f
-            setTypeface(null, Typeface.BOLD)
-            gravity = Gravity.CENTER
-            setPadding(0, 22, 0, 22)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        fun makeLabel(label: String): TextView {
+            val tv = TextView(context)
+            tv.text = label
+            tv.textSize = 13.5f
+            tv.setTypeface(null, Typeface.BOLD)
+            tv.gravity = Gravity.CENTER
+            tv.layoutParams = LinearLayout.LayoutParams(0, ui.dp(40), 1f)
+            return tv
         }
-        val fileTabBtn = TextView(context).apply {
-            text = "📦 Files & APKs"
-            textSize = 14f
-            setTypeface(null, Typeface.BOLD)
-            gravity = Gravity.CENTER
-            setPadding(0, 22, 0, 22)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        val videoTabBtn = makeLabel("🎬 Videos & Streams")
+        val fileTabBtn = makeLabel("📦 Files & APKs")
+        val labels = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        labels.addView(videoTabBtn)
+        labels.addView(fileTabBtn)
+        segment.addView(labels)
+        root.addView(segment)
+
+        var segHalf = 0
+        segment.addOnLayoutChangeListener { _, left, _, right, _, _, _, _, _ ->
+            val half = (right - left - segment.paddingLeft - segment.paddingRight) / 2
+            if (half > 0 && half != segHalf) {
+                segHalf = half
+                indicator.layoutParams = FrameLayout.LayoutParams(half, ui.dp(40))
+                indicator.translationX = if (selectedTab == Category.VIDEO) 0f else half.toFloat()
+            }
         }
-        tabBar.addView(videoTabBtn)
-        tabBar.addView(fileTabBtn)
-        root.addView(tabBar)
 
         val scroll = ScrollView(context).apply {
+            isVerticalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
         }
         val listContainer = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
+            setPadding(0, 0, 0, ui.dp(24))
         }
         scroll.addView(listContainer)
         root.addView(scroll)
 
         val runningAnimators = mutableListOf<ValueAnimator>()
+        val refs = HashMap<String, Pair<TextView, View>>()
+        var lastSignature = ""
 
         fun stopAllAnimators() {
             runningAnimators.forEach { it.cancel() }
             runningAnimators.clear()
         }
 
-        fun updateTabStyles() {
+        fun updateTabStyles(animate: Boolean) {
             val isVid = selectedTab == Category.VIDEO
-            videoTabBtn.background = if (isVid) roundBg(Color.parseColor("#24C16B"), 28f) else null
-            videoTabBtn.setTextColor(if (isVid) Color.WHITE else Color.parseColor("#5C626D"))
-
-            fileTabBtn.background = if (!isVid) roundBg(Color.parseColor("#181C24"), 28f) else null
-            fileTabBtn.setTextColor(if (!isVid) Color.WHITE else Color.parseColor("#5C626D"))
+            videoTabBtn.setTextColor(if (isVid) Color.WHITE else theme.sub)
+            fileTabBtn.setTextColor(if (!isVid) Color.WHITE else theme.sub)
+            val target = if (isVid) 0f else segHalf.toFloat()
+            if (animate && segHalf > 0) {
+                indicator.animate()
+                    .translationX(target)
+                    .setDuration(280)
+                    .setInterpolator(OvershootInterpolator(0.9f))
+                    .start()
+            } else {
+                indicator.translationX = target
+            }
         }
 
-        fun renderList() {
+        fun currentItems(): List<DownloadRecord> =
+            if (selectedTab == Category.VIDEO) getVideoRecords() else getFileRecords()
+
+        fun signatureOf(items: List<DownloadRecord>): String =
+            items.joinToString("|") { it.id + ":" + it.status.name }
+
+        fun statusTextOf(rec: DownloadRecord): String = when (rec.status) {
+            Status.DOWNLOADING -> {
+                val sizePart = formatBytes(rec.downloadedBytes) +
+                    if (rec.totalBytes > 0L) " / ${formatBytes(rec.totalBytes)}" else ""
+                val speedPart = if (rec.speedBytesPerSec > 0L) " • ${formatBytes(rec.speedBytesPerSec)}/s" else ""
+                val pctPart = if (rec.progress > 0) " (${rec.progress}%)" else ""
+                "$sizePart$speedPart$pctPart"
+            }
+            Status.COMPLETED -> "${formatBytes(File(rec.localPath).length().coerceAtLeast(rec.downloadedBytes))} • Saved"
+            Status.FAILED -> "Failed or cancelled"
+        }
+
+        fun renderList(animate: Boolean) {
             stopAllAnimators()
+            refs.clear()
             listContainer.removeAllViews()
-            val items = if (selectedTab == Category.VIDEO) getVideoRecords() else getFileRecords()
+            val items = currentItems()
+            lastSignature = signatureOf(items)
 
             if (items.isEmpty()) {
-                listContainer.addView(TextView(context).apply {
-                    text = if (selectedTab == Category.VIDEO) {
-                        "No video downloads yet.\nTap the floating ⬇ Media pill while watching a video."
-                    } else {
-                        "No files or APKs downloaded yet."
-                    }
-                    textSize = 14f
-                    setTextColor(Color.parseColor("#7A808A"))
-                    gravity = Gravity.CENTER
-                    setPadding(24, 140, 24, 0)
-                })
+                val empty = TextView(context)
+                empty.text = if (selectedTab == Category.VIDEO) {
+                    "No video downloads yet.\nTap the floating ⬇ Media pill while watching a video."
+                } else {
+                    "No files or APKs downloaded yet."
+                }
+                empty.textSize = 14f
+                empty.setTextColor(theme.sub)
+                empty.gravity = Gravity.CENTER
+                empty.setPadding(ui.dp(24), ui.dp(80), ui.dp(24), 0)
+                listContainer.addView(empty)
                 return
             }
 
-            items.forEach { rec ->
-                val card = LinearLayout(context).apply {
-                    orientation = LinearLayout.VERTICAL
-                    background = roundBg(Color.WHITE, 34f)
-                    setPadding(32, 26, 28, 26)
-                    layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply { bottomMargin = 18 }
-                }
+            items.forEachIndexed { idx, rec ->
+                val isVideo = rec.category == Category.VIDEO
+                val tint = if (isVideo) theme.green else theme.blue
 
-                val topRow = LinearLayout(context).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                }
+                val card = LinearLayout(context)
+                card.orientation = LinearLayout.VERTICAL
+                card.background = roundBg(theme.card, ui.dpf(20))
+                card.setPadding(ui.dp(14), ui.dp(14), ui.dp(8), ui.dp(14))
+                val cardLp = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+                cardLp.bottomMargin = ui.dp(10)
+                card.layoutParams = cardLp
 
-                // Distinct Animated Leading Badge per Category
-                val badgeTv = TextView(context).apply {
-                    text = if (rec.category == Category.VIDEO) "⬇" else "📦"
-                    textSize = 16f
-                    setTypeface(null, Typeface.BOLD)
-                    gravity = Gravity.CENTER
-                    setTextColor(Color.WHITE)
-                    background = roundBg(
-                        if (rec.category == Category.VIDEO) Color.parseColor("#24C16B")
-                        else Color.parseColor("#181C24"),
-                        26f
-                    )
-                    layoutParams = LinearLayout.LayoutParams(82, 82).apply { rightMargin = 22 }
-                }
+                val topRow = LinearLayout(context)
+                topRow.orientation = LinearLayout.HORIZONTAL
+                topRow.gravity = Gravity.CENTER_VERTICAL
 
-                if (rec.status == Status.DOWNLOADING) {
-                    if (rec.category == Category.VIDEO) {
-                        // Video Animation 1: Vertical bouncing stream arrow + emerald pulse
-                        val bounce = ObjectAnimator.ofFloat(badgeTv, "translationY", -6f, 6f).apply {
-                            duration = 550L
-                            repeatMode = ValueAnimator.REVERSE
-                            repeatCount = ValueAnimator.INFINITE
-                            interpolator = AccelerateDecelerateInterpolator()
-                            start()
-                        }
-                        runningAnimators.add(bounce)
-                    } else {
-                        // File/APK Animation 1: Smooth rotating package pulse
-                        val spin = ObjectAnimator.ofFloat(badgeTv, "rotation", -12f, 12f).apply {
-                            duration = 480L
-                            repeatMode = ValueAnimator.REVERSE
-                            repeatCount = ValueAnimator.INFINITE
-                            interpolator = AccelerateDecelerateInterpolator()
-                            start()
-                        }
-                        runningAnimators.add(spin)
+                val badgeTv = TextView(context)
+                badgeTv.text = if (isVideo) "🎬" else "📦"
+                badgeTv.textSize = 18f
+                badgeTv.gravity = Gravity.CENTER
+                badgeTv.background = roundBg((tint and 0x00FFFFFF) or 0x2E000000, ui.dpf(13))
+                val badgeLp = LinearLayout.LayoutParams(ui.dp(42), ui.dp(42))
+                badgeLp.marginEnd = ui.dp(12)
+                badgeTv.layoutParams = badgeLp
+
+                val infoCol = LinearLayout(context)
+                infoCol.orientation = LinearLayout.VERTICAL
+                infoCol.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+
+                val nameTv = TextView(context)
+                nameTv.text = rec.fileName
+                nameTv.textSize = 15f
+                nameTv.maxLines = 1
+                nameTv.ellipsize = android.text.TextUtils.TruncateAt.END
+                nameTv.setTypeface(null, Typeface.BOLD)
+                nameTv.setTextColor(theme.text)
+
+                val subTv = TextView(context)
+                subTv.text = statusTextOf(rec)
+                subTv.textSize = 12f
+                subTv.maxLines = 1
+                subTv.setTypeface(null, if (rec.status == Status.DOWNLOADING) Typeface.BOLD else Typeface.NORMAL)
+                subTv.setTextColor(
+                    when (rec.status) {
+                        Status.DOWNLOADING -> tint
+                        Status.COMPLETED -> theme.sub
+                        Status.FAILED -> theme.danger
                     }
-                }
-
-                val infoCol = LinearLayout(context).apply {
-                    orientation = LinearLayout.VERTICAL
-                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                }
-
-                val nameTv = TextView(context).apply {
-                    text = rec.fileName
-                    textSize = 15f
-                    maxLines = 1
-                    setTypeface(null, Typeface.BOLD)
-                    setTextColor(Color.parseColor("#141414"))
-                }
-
-                val statusText = when (rec.status) {
-                    Status.DOWNLOADING -> {
-                        val sizePart = formatBytes(rec.downloadedBytes) +
-                            if (rec.totalBytes > 0L) " / ${formatBytes(rec.totalBytes)}" else ""
-                        val speedPart = if (rec.speedBytesPerSec > 0L) " • ${formatBytes(rec.speedBytesPerSec)}/s" else ""
-                        val pctPart = if (rec.progress > 0) " (${rec.progress}%)" else ""
-                        "$sizePart$speedPart$pctPart"
-                    }
-                    Status.COMPLETED -> "${formatBytes(File(rec.localPath).length().coerceAtLeast(rec.downloadedBytes))} • Saved"
-                    Status.FAILED -> "Failed or cancelled"
-                }
-
-                val subTv = TextView(context).apply {
-                    text = statusText
-                    textSize = 12f
-                    setTypeface(null, if (rec.status == Status.DOWNLOADING) Typeface.BOLD else Typeface.NORMAL)
-                    setTextColor(
-                        when (rec.status) {
-                            Status.DOWNLOADING -> Color.parseColor("#24C16B")
-                            Status.COMPLETED -> Color.parseColor("#6E737D")
-                            Status.FAILED -> Color.parseColor("#E53935")
-                        }
-                    )
-                    setPadding(0, 6, 0, 0)
-                }
+                )
+                subTv.setPadding(0, ui.dp(3), 0, 0)
 
                 infoCol.addView(nameTv)
                 infoCol.addView(subTv)
                 topRow.addView(badgeTv)
                 topRow.addView(infoCol)
 
-                // Action Pill
                 if (rec.status == Status.COMPLETED) {
                     val isApk = rec.fileName.endsWith(".apk", ignoreCase = true)
-                    val actionBtn = TextView(context).apply {
-                        text = when {
-                            rec.category == Category.VIDEO -> "▶ Play"
-                            isApk -> "Install"
-                            else -> "Open"
-                        }
-                        textSize = 13f
-                        setTypeface(null, Typeface.BOLD)
-                        setTextColor(Color.WHITE)
-                        background = roundBg(
-                            if (rec.category == Category.VIDEO) Color.parseColor("#24C16B")
-                            else Color.parseColor("#181C24"),
-                            24f
-                        )
-                        setPadding(26, 14, 26, 14)
-                        setOnClickListener {
-                            if (rec.category == Category.VIDEO) {
-                                dialog.dismiss()
-                                onPlayLocalVideo(rec)
-                            } else {
-                                openFileExternally(rec)
-                            }
+                    val actionBtn = TextView(context)
+                    actionBtn.text = when {
+                        isVideo -> "▶ Play"
+                        isApk -> "Install"
+                        else -> "Open"
+                    }
+                    actionBtn.textSize = 13f
+                    actionBtn.setTypeface(null, Typeface.BOLD)
+                    actionBtn.setTextColor(Color.WHITE)
+                    actionBtn.background = roundBg(tint, ui.dpf(16))
+                    actionBtn.setPadding(ui.dp(14), ui.dp(8), ui.dp(14), ui.dp(8))
+                    actionBtn.hyperPress(0.9f)
+                    actionBtn.setOnClickListener {
+                        if (isVideo) {
+                            dialog.dismiss()
+                            onPlayLocalVideo(rec)
+                        } else {
+                            openFileExternally(rec)
                         }
                     }
                     topRow.addView(actionBtn)
                 }
 
-                val delBtn = TextView(context).apply {
-                    text = "✕"
-                    textSize = 15f
-                    setTextColor(Color.parseColor("#8E9299"))
-                    setPadding(20, 12, 6, 12)
-                    setOnClickListener {
-                        deleteRecord(rec.id)
-                        renderList()
-                    }
+                val delBtn = TextView(context)
+                delBtn.text = "✕"
+                delBtn.textSize = 15f
+                delBtn.setTextColor(theme.sub)
+                delBtn.gravity = Gravity.CENTER
+                delBtn.layoutParams = LinearLayout.LayoutParams(ui.dp(40), ui.dp(40))
+                delBtn.setOnClickListener {
+                    card.animate()
+                        .alpha(0f)
+                        .translationX(ui.dp(80).toFloat())
+                        .setDuration(180)
+                        .withEndAction {
+                            deleteRecord(rec.id)
+                            renderList(false)
+                        }
+                        .start()
                 }
                 topRow.addView(delBtn)
                 card.addView(topRow)
 
-                // Distinct Animated Progress Bar while Downloading
                 if (rec.status == Status.DOWNLOADING) {
-                    val track = FrameLayout(context).apply {
-                        background = roundBg(Color.parseColor("#EAECEF"), 12f)
-                        layoutParams = LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.MATCH_PARENT,
-                            14
-                        ).apply { topMargin = 18 }
-                    }
+                    val track = FrameLayout(context)
+                    track.background = roundBg(theme.divider, ui.dpf(3))
+                    val trackLp = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        ui.dp(6)
+                    )
+                    trackLp.topMargin = ui.dp(12)
+                    trackLp.rightMargin = ui.dp(6)
+                    track.layoutParams = trackLp
 
-                    val fillBar = View(context).apply {
-                        background = roundBg(
-                            if (rec.category == Category.VIDEO) Color.parseColor("#24C16B")
-                            else Color.parseColor("#2563EB"),
-                            12f
-                        )
-                        val pct = rec.progress.coerceIn(12, 100) / 100f
-                        layoutParams = FrameLayout.LayoutParams(
-                            (context.resources.displayMetrics.widthPixels * 0.72f * pct).toInt(),
-                            FrameLayout.LayoutParams.MATCH_PARENT
-                        )
-                    }
-                    track.addView(fillBar)
-
-                    if (rec.category == Category.VIDEO) {
-                        // Video Animation 2: Pulsing emerald wave glow across the progress bar
-                        val shimmer = ObjectAnimator.ofFloat(fillBar, "alpha", 0.55f, 1.0f).apply {
-                            duration = 650L
-                            repeatMode = ValueAnimator.REVERSE
-                            repeatCount = ValueAnimator.INFINITE
-                            start()
-                        }
-                        runningAnimators.add(shimmer)
-                    } else {
-                        // File/APK Animation 2: Sliding scanner pulse across the track
-                        val slide = ObjectAnimator.ofFloat(fillBar, "translationX", 0f, 36f).apply {
-                            duration = 700L
-                            repeatMode = ValueAnimator.REVERSE
-                            repeatCount = ValueAnimator.INFINITE
-                            interpolator = LinearInterpolator()
-                            start()
-                        }
-                        runningAnimators.add(slide)
-                    }
+                    val fill = View(context)
+                    fill.background = roundBg(tint, ui.dpf(3))
+                    fill.layoutParams = FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT
+                    )
+                    fill.pivotX = 0f
+                    fill.scaleX = rec.progress.coerceIn(3, 100) / 100f
+                    track.addView(fill)
                     card.addView(track)
+
+                    val pulse = ObjectAnimator.ofFloat(fill, "alpha", 0.55f, 1.0f)
+                    pulse.duration = 700L
+                    pulse.repeatMode = ValueAnimator.REVERSE
+                    pulse.repeatCount = ValueAnimator.INFINITE
+                    pulse.start()
+                    runningAnimators.add(pulse)
+
+                    refs[rec.id] = Pair(subTv, fill)
                 }
 
                 listContainer.addView(card)
+
+                if (animate && idx < 8) {
+                    card.alpha = 0f
+                    card.translationY = ui.dp(24).toFloat()
+                    card.animate()
+                        .alpha(1f)
+                        .translationY(0f)
+                        .setStartDelay(idx * 45L)
+                        .setDuration(340)
+                        .setInterpolator(DecelerateInterpolator(2.2f))
+                        .start()
+                }
             }
         }
 
-        // Live refresh loop while dialog is open
+        // Live refresh: only updates the numbers and bars, so the list never jumps
         val refresher = object : Runnable {
             override fun run() {
                 if (!dialog.isShowing) return
                 if (activeCount() > 0) {
-                    renderList()
+                    val items = currentItems()
+                    if (signatureOf(items) != lastSignature) {
+                        renderList(false)
+                    } else {
+                        for (rec in items) {
+                            val pair = refs[rec.id] ?: continue
+                            pair.first.text = statusTextOf(rec)
+                            pair.second.animate()
+                                .scaleX(rec.progress.coerceIn(3, 100) / 100f)
+                                .setDuration(900)
+                                .setInterpolator(DecelerateInterpolator())
+                                .start()
+                        }
+                    }
                 }
                 mainHandler.postDelayed(this, 1000L)
             }
         }
 
         videoTabBtn.setOnClickListener {
-            selectedTab = Category.VIDEO
-            updateTabStyles()
-            renderList()
+            if (selectedTab != Category.VIDEO) {
+                selectedTab = Category.VIDEO
+                updateTabStyles(true)
+                renderList(true)
+            }
         }
         fileTabBtn.setOnClickListener {
-            selectedTab = Category.FILE
-            updateTabStyles()
-            renderList()
+            if (selectedTab != Category.FILE) {
+                selectedTab = Category.FILE
+                updateTabStyles(true)
+                renderList(true)
+            }
         }
 
         dialog.setOnDismissListener {
             stopAllAnimators()
             mainHandler.removeCallbacks(refresher)
         }
+        dialog.setOnKeyListener { _, keyCode, event ->
+            if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+                closeDownloads()
+                true
+            } else {
+                false
+            }
+        }
 
-        updateTabStyles()
-        renderList()
+        updateTabStyles(false)
+        renderList(false)
         mainHandler.postDelayed(refresher, 1000L)
         dialog.setContentView(root)
         dialog.show()
+        ui.animateIn(root, root)
     }
 
     private fun formatBytes(bytes: Long): String {
