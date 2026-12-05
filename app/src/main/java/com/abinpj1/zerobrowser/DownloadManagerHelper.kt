@@ -304,7 +304,7 @@ class DownloadManagerHelper(private val context: Context) {
                 record.status = Status.FAILED
                 record.speedBytesPerSec = 0L
                 record.phase = ""
-                record.error = e.message ?: e.javaClass.simpleName
+                record.error = friendlyError(e)
                 persistRecords()
             }
         } finally {
@@ -312,6 +312,19 @@ class DownloadManagerHelper(private val context: Context) {
                 work.deleteRecursively()
             } catch (_: Exception) {
             }
+        }
+    }
+
+    private fun friendlyError(e: Exception): String {
+        val m = e.message ?: e.javaClass.simpleName
+        return when {
+            m.contains("403") ->
+                "The site refused this link (403). Reload the page, play the video for a moment, then try again."
+            m.contains("404") ->
+                "This link no longer exists (404). Reload the page and try again."
+            m.contains("timeout", ignoreCase = true) || m.contains("Unable to resolve host", ignoreCase = true) ->
+                "Network problem. Check your connection and tap Retry."
+            else -> m
         }
     }
 
@@ -690,7 +703,7 @@ class DownloadManagerHelper(private val context: Context) {
                         "$size • Saved$adNote"
                     }
                     Status.FAILED -> {
-                        if (rec.error.isNotBlank()) "Failed: ${rec.error.take(80)}" else "Failed or cancelled"
+                        if (rec.error.isNotBlank()) "Failed: ${rec.error.take(150)}" else "Failed or cancelled"
                     }
                 }
 

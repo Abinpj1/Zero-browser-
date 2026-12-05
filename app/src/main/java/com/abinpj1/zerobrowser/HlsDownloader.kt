@@ -9,6 +9,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.RandomAccessFile
+import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.URL
@@ -86,27 +87,41 @@ class JobProgress(private val onUpdate: (JobProgress) -> Unit) {
 class Attempt {
     val startedAt = System.currentTimeMillis()
     @Volatile var lastByteAt = startedAt
-    @Volatile var call: Call? = null
+    @Volatile var cancelHook: (() -> Unit)? = null
     @Volatile var stalled = false
     val bytes = AtomicLong(0L)
 }
 
-class HttpResult(private val response: Response) : java.io.Closeable {
-    val code: Int get() = response.code
-    val contentType: String get() = response.header("Content-Type") ?: ""
-    val contentLength: Long get() = response.body?.contentLength() ?: -1L
-    fun header(name: String): String? = response.header(name)
-    fun stream(): InputStream = response.body?.byteStream() ?: throw IOException("Empty response")
+/** An answer from a server. It wraps either an OkHttp response or an old-style HttpURLConnection. */
+class HttpResult(private val response: Response?, private val conn: HttpURLConnection?) : java.io.Closeable {
+    val code: Int = response?.code ?: (conn?.responseCode ?: -1)
+    val contentType: String = response?.header("Content-Type") ?: (conn?.contentType ?: "")
+    val contentLength: Long = response?.body?.contentLength() ?: (conn?.contentLengthLong ?: -1L)
+
+    fun header(name: String): String? = response?.header(name) ?: conn?.getHeaderField(name)
+
+    fun stream(): InputStream {
+        if (response != null) return response.body?.byteStream() ?: throw IOException("Empty response")
+        val c = conn ?: throw IOException("No connection")
+        return c.inputStream
+    }
+
     override fun close() {
         try {
-            response.close()
+            response?.close()
+        } catch (_: Exception) {
+        }
+        try {
+            conn?.disconnect()
         } catch (_: Exception) {
         }
     }
 }
 
 object Net {
-    // Many phones (Jio, for example) have IPv6 that hangs on some servers, so try IPv4 first.
+    private val redirectCodes = setOf(301, 302, 303, 307, 308)
+
+    // Many phones (Jio, for example) have IPv6 that hangs on some servers, so one style tries IPv4 first.
     private val ipv4First = object : Dns {
         override fun lookup(hostname: String): List<InetAddress> {
             val all = Dns.SYSTEM.lookup(hostname)
@@ -114,29 +129,54 @@ object Net {
         }
     }
 
-    // HTTP/1.1 gives every connection its own full-speed socket (HTTP/2 squeezes them into one).
-    val client: OkHttpClient by lazy {
+    private val pool = ConnectionPool(24, 2, TimeUnit.MINUTES)
+
+    private fun baseBuilder(): OkHttpClient.Builder =
         OkHttpClient.Builder()
-            .protocols(listOf(Protocol.HTTP_1_1))
-            .dns(ipv4First)
-            .connectionPool(ConnectionPool(24, 2, TimeUnit.MINUTES))
+            .connectionPool(pool)
             .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(12, TimeUnit.SECONDS)
             .writeTimeout(10, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .retryOnConnectionFailure(true)
-            .build()
+
+    // Style 0: plain parallel sockets, like Aurex
+    private val clientH1: OkHttpClient by lazy {
+        baseBuilder().protocols(listOf(Protocol.HTTP_1_1)).build()
     }
+
+    // Style 1: lets the server pick HTTP/2
+    private val clientH2: OkHttpClient by lazy { baseBuilder().build() }
+
+    // Style 3: HTTP/1.1 with IPv4 first
+    private val clientH1V4: OkHttpClient by lazy {
+        baseBuilder().protocols(listOf(Protocol.HTTP_1_1)).dns(ipv4First).build()
+    }
+
+    // The order in which connection styles are tried. Style 2 is the old HttpURLConnection.
+    private val styleOrder = listOf(0, 2, 1, 3)
+
+    // Which style worked last for each website
+    private val stickyStyle = ConcurrentHashMap<String, Int>()
 
     private fun clean(v: String): String = v.filter { it.code in 32..126 }
 
-    fun open(
+    private fun hostOf(url: String): String {
+        return try {
+            URL(url).host.lowercase(Locale.US)
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun openOk(
+        client: OkHttpClient,
         url: String,
         h: StreamHeaders,
-        rangeStart: Long = -1L,
-        rangeLen: Long = -1L,
-        attempt: Attempt? = null
+        rangeStart: Long,
+        rangeLen: Long,
+        attempt: Attempt?
     ): HttpResult {
         val rb = Request.Builder().url(url)
         if (h.userAgent.isNotBlank()) rb.header("User-Agent", clean(h.userAgent))
@@ -148,9 +188,106 @@ object Net {
             val end = if (rangeLen > 0L) (rangeStart + rangeLen - 1L).toString() else ""
             rb.header("Range", "bytes=$rangeStart-$end")
         }
-        val call = client.newCall(rb.build())
-        attempt?.call = call
-        return HttpResult(call.execute())
+        val call: Call = client.newCall(rb.build())
+        if (attempt != null) attempt.cancelHook = { call.cancel() }
+        return HttpResult(call.execute(), null)
+    }
+
+    private fun openLegacy(
+        url: String,
+        h: StreamHeaders,
+        rangeStart: Long,
+        rangeLen: Long,
+        attempt: Attempt?
+    ): HttpResult {
+        var current = url
+        for (hop in 0..6) {
+            val c = URL(current).openConnection() as HttpURLConnection
+            c.connectTimeout = 10000
+            c.readTimeout = 12000
+            c.instanceFollowRedirects = false
+            if (h.userAgent.isNotBlank()) c.setRequestProperty("User-Agent", clean(h.userAgent))
+            if (h.referer.isNotBlank()) c.setRequestProperty("Referer", clean(h.referer))
+            if (h.origin.isNotBlank()) c.setRequestProperty("Origin", clean(h.origin))
+            if (h.cookie.isNotBlank()) c.setRequestProperty("Cookie", clean(h.cookie))
+            c.setRequestProperty("Accept", "*/*")
+            c.setRequestProperty("Accept-Encoding", "identity")
+            if (rangeStart >= 0L) {
+                val end = if (rangeLen > 0L) (rangeStart + rangeLen - 1L).toString() else ""
+                c.setRequestProperty("Range", "bytes=$rangeStart-$end")
+            }
+            if (attempt != null) {
+                attempt.cancelHook = {
+                    try {
+                        c.disconnect()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+            val code = c.responseCode
+            if (code in redirectCodes) {
+                val loc = c.getHeaderField("Location")
+                c.disconnect()
+                if (loc.isNullOrBlank()) throw IOException("Bad redirect")
+                current = URL(URL(current), loc).toString()
+                continue
+            }
+            return HttpResult(null, c)
+        }
+        throw IOException("Too many redirects")
+    }
+
+    private fun openWith(
+        style: Int,
+        url: String,
+        h: StreamHeaders,
+        rangeStart: Long,
+        rangeLen: Long,
+        attempt: Attempt?
+    ): HttpResult {
+        return when (style) {
+            0 -> openOk(clientH1, url, h, rangeStart, rangeLen, attempt)
+            1 -> openOk(clientH2, url, h, rangeStart, rangeLen, attempt)
+            2 -> openLegacy(url, h, rangeStart, rangeLen, attempt)
+            else -> openOk(clientH1V4, url, h, rangeStart, rangeLen, attempt)
+        }
+    }
+
+    /**
+     * Opens a link. If the site answers 403 (refused), the next connection style is tried,
+     * and the style that works is remembered for that website.
+     */
+    fun open(
+        url: String,
+        h: StreamHeaders,
+        rangeStart: Long = -1L,
+        rangeLen: Long = -1L,
+        attempt: Attempt? = null
+    ): HttpResult {
+        val host = hostOf(url)
+        val preferred = stickyStyle[host]
+        val order = if (preferred == null) styleOrder else listOf(preferred) + styleOrder.filter { it != preferred }
+
+        var blocked: HttpResult? = null
+        var lastError: IOException? = null
+        for (style in order) {
+            try {
+                val r = openWith(style, url, h, rangeStart, rangeLen, attempt)
+                if (r.code == 403) {
+                    if (blocked == null) blocked = r else r.close()
+                    continue
+                }
+                blocked?.close()
+                stickyStyle[host] = style
+                return r
+            } catch (e: IOException) {
+                lastError = e
+                // A timeout or a cut connection is not about the style, so do not try the others
+                if (attempt?.stalled == true || e is java.net.SocketTimeoutException) break
+            }
+        }
+        if (blocked != null) return blocked
+        throw lastError ?: IOException("Could not connect")
     }
 
     fun readText(url: String, h: StreamHeaders): String {
@@ -164,6 +301,7 @@ object Net {
                 return text
             } catch (e: Exception) {
                 last = e.message ?: e.javaClass.simpleName
+                if (last.contains("HTTP 403") || last.contains("HTTP 404")) break
                 Thread.sleep(300L * i)
             }
         }
@@ -548,14 +686,14 @@ object HlsDownloader {
                 val avg = if (age > 0L) att.bytes.get() * 1000L / age else 0L
                 if (idle > 8000L || (age > 20000L && avg < 40_000L)) {
                     att.stalled = true
-                    att.call?.cancel()
+                    att.cancelHook?.invoke()
                 }
             }
         }
 
         fun cancelAll() {
             for (att in running.values) {
-                att.call?.cancel()
+                att.cancelHook?.invoke()
             }
         }
     }
