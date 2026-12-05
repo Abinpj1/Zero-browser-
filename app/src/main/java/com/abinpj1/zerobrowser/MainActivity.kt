@@ -1444,209 +1444,322 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildHomeHtml(): String {
-        val bgCss = if (homeBgCustomDataUrl.isNotEmpty()) {
-            "background: linear-gradient(rgba(10,12,18,0.42), rgba(10,12,18,0.62)), url('$homeBgCustomDataUrl') center/cover no-repeat fixed;"
+        val dark = HyperTheme.from(this).dark
+        val hasWallpaper = homeBgCustomDataUrl.isNotEmpty()
+        val density = resources.displayMetrics.density
+        val topPad = maxOf((topBar.height / density).toInt(), 110) + 8
+        val botPad = maxOf((bottomBar.height / density).toInt(), 90) + 16
+
+        val bodyClass = (if (dark) "dark" else "light") + (if (hasWallpaper) " wp" else "")
+        val bodyStyle = if (hasWallpaper) {
+            "style=\"background: linear-gradient(rgba(10,12,18,0.42), rgba(10,12,18,0.62)), url('$homeBgCustomDataUrl') center/cover no-repeat fixed;\""
         } else {
-            "background: radial-gradient(circle at top right, #1e293b, #0f172a 65%, #090d16 100%);"
+            ""
         }
+
+        fun esc(s: String): String = s
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace("\"", "&quot;")
+            .replace("'", "&#39;")
+
+        val nf = java.text.NumberFormat.getIntegerInstance()
+        val blocked = nf.format(adBlock.threatsBlocked.get())
+        val popups = nf.format(adBlock.popupsBlocked.get())
+        val rules = nf.format(adBlock.ruleCount())
 
         val cardsHtml = StringBuilder()
         getBookmarks().forEachIndexed { idx, bm ->
-            val safeTitle = bm.title.replace("<", "&lt;").replace(">", "&gt;")
-            val safeUrl = bm.url.replace("'", "\\'")
-            val initial = safeTitle.firstOrNull()?.uppercaseChar() ?: 'Z'
-            val delayMs = (idx * 35).coerceAtMost(280)
+            val initial = bm.title.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "Z"
+            val hue = Math.abs(bm.title.hashCode() % 360)
+            val hue2 = (hue + 32) % 360
+            val delayMs = minOf(idx, 12) * 40
             cardsHtml.append(
-                """
-                <div class="card" style="animation-delay:${delayMs}ms" onclick="ZeroHome.openUrl('$safeUrl')">
-                    <button class="del" onclick="event.stopPropagation(); ZeroHome.removeBookmark($idx)">✕</button>
-                    <div class="icon">$initial</div>
-                    <div class="label">$safeTitle</div>
-                </div>
-                """.trimIndent()
+                "<div class=\"app\" style=\"--h1:$hue;--h2:$hue2;--d:${delayMs}ms\" data-url=\"${esc(bm.url)}\">" +
+                    "<button class=\"x\" onclick=\"event.stopPropagation();ZeroHome.removeBookmark($idx)\">✕</button>" +
+                    "<div class=\"ic\">${esc(initial)}</div>" +
+                    "<div class=\"lb\">${esc(bm.title)}</div>" +
+                    "</div>"
             )
         }
 
         return """
-        <!DOCTYPE html>
-        <html>
-        <head>
-        <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
-        <style>
-            * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-            body {
-                margin: 0; padding: 84px 20px 84px;
-                min-height: 100vh;
-                font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-                color: #ffffff;
-                $bgCss
-                animation: pageEnter 0.3s cubic-bezier(0.22, 1, 0.36, 1);
-            }
-            @keyframes pageEnter {
-                from { opacity: 0; transform: translateY(10px); }
-                to { opacity: 1; transform: translateY(0); }
-            }
-            @keyframes popCard {
-                from { opacity: 0; transform: scale(0.9); }
-                to { opacity: 1; transform: scale(1); }
-            }
-            .top-actions {
-                display: flex; justify-content: flex-end; gap: 10px; margin-bottom: 24px;
-            }
-            .chip {
-                background: rgba(255,255,255,0.14); backdrop-filter: blur(12px);
-                border: 1px solid rgba(255,255,255,0.18); color: #fff;
-                padding: 8px 14px; border-radius: 20px; font-size: 12px; font-weight: 600;
-                transition: transform 0.14s ease;
-            }
-            .chip:active { transform: scale(0.92); }
-            .brand {
-                text-align: center; margin: 14px 0 26px;
-            }
-            .brand h1 {
-                margin: 0; font-size: 30px; font-weight: 800; letter-spacing: 1px;
-            }
-            .brand p {
-                margin: 5px 0 0; font-size: 12px; color: rgba(255,255,255,0.68);
-            }
-            .search-box {
-                display: flex; align-items: center;
-                background: rgba(255,255,255,0.15); backdrop-filter: blur(16px);
-                border: 1px solid rgba(255,255,255,0.22);
-                border-radius: 28px; padding: 6px 14px; margin-bottom: 30px;
-                transition: transform 0.16s ease, border-color 0.16s ease;
-            }
-            .search-box:focus-within {
-                transform: scale(1.015);
-                border-color: rgba(255,255,255,0.45);
-            }
-            .search-box input {
-                flex: 1; background: transparent; border: none; outline: none;
-                color: #fff; font-size: 15px; padding: 10px 8px;
-            }
-            .search-box input::placeholder { color: rgba(255,255,255,0.65); }
-            .search-box button {
-                background: #24C16B; border: none; color: #fff; font-weight: 700;
-                padding: 9px 16px; border-radius: 20px; font-size: 13px;
-            }
-            .grid {
-                display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px;
-            }
-            .card {
-                position: relative;
-                background: rgba(255,255,255,0.12); backdrop-filter: blur(12px);
-                border: 1px solid rgba(255,255,255,0.16);
-                border-radius: 20px; padding: 14px 6px 12px;
-                display: flex; flex-direction: column; align-items: center;
-                animation: popCard 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
-                transition: transform 0.14s ease;
-            }
-            .card:active { transform: scale(0.91); }
-            .icon {
-                width: 44px; height: 44px; border-radius: 15px;
-                background: rgba(255,255,255,0.2);
-                display: flex; align-items: center; justify-content: center;
-                font-size: 19px; font-weight: 800; margin-bottom: 8px;
-            }
-            .label {
-                font-size: 11px; font-weight: 600; text-align: center;
-                white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%;
-            }
-            .del {
-                position: absolute; top: 4px; right: 5px;
-                background: transparent; border: none; color: rgba(255,255,255,0.55);
-                font-size: 10px; padding: 2px 4px;
-            }
-            .modal {
-                display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.65);
-                align-items: center; justify-content: center; padding: 24px;
-                animation: pageEnter 0.18s ease;
-            }
-            .modal-card {
-                background: #181c24; border-radius: 24px; padding: 22px; width: 100%; max-width: 340px;
-                border: 1px solid rgba(255,255,255,0.15);
-            }
-            .modal-card h3 { margin: 0 0 14px; font-size: 17px; }
-            .modal-card input {
-                width: 100%; padding: 12px; margin-bottom: 12px; border-radius: 14px;
-                border: 1px solid rgba(255,255,255,0.18); background: rgba(255,255,255,0.08);
-                color: #fff; font-size: 14px; outline: none;
-            }
-            .modal-actions { display: flex; gap: 10px; justify-content: flex-end; }
-            .modal-actions button {
-                padding: 10px 16px; border-radius: 14px; border: none; font-weight: 700;
-                transition: transform 0.12s ease, opacity 0.12s ease;
-            }
-            .modal-actions button:active { transform: scale(0.92); }
-        </style>
-        </head>
-        <body>
-            <div class="top-actions">
-                <div class="chip" onclick="ZeroHome.pickWallpaper()">🖼 Wallpaper</div>
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, viewport-fit=cover">
+<style>
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html, body { margin: 0; }
+.light {
+    --text: #14161a; --sub: #6b7280; --glass: rgba(255,255,255,0.8);
+    --stroke: rgba(20,22,26,0.07); --field: #f2f4f7; --sheet: #ffffff;
+    --bg: linear-gradient(180deg, #e8f0ff 0%, #f5f7fc 55%, #f2f4f7 100%);
+}
+.dark {
+    --text: #ffffff; --sub: #98a2b3; --glass: rgba(255,255,255,0.07);
+    --stroke: rgba(255,255,255,0.09); --field: rgba(255,255,255,0.08); --sheet: #1c1c1e;
+    --bg: radial-gradient(circle at 85% 0%, #16233f, #0b0f1a 60%, #05070c 100%);
+}
+.wp {
+    --text: #ffffff; --sub: rgba(255,255,255,0.75); --glass: rgba(255,255,255,0.14);
+    --stroke: rgba(255,255,255,0.2); --field: rgba(255,255,255,0.16);
+}
+.wp .glass, .wp .search, .wp .round {
+    -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px);
+}
+body {
+    --accent: #3482ff;
+    min-height: 100vh;
+    padding: ${topPad}px 18px ${botPad}px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    color: var(--text);
+    background: var(--bg);
+    overflow-x: hidden;
+}
+@keyframes rise { from { opacity: 0; transform: translateY(22px); } to { opacity: 1; transform: none; } }
+@keyframes pop { from { opacity: 0; transform: scale(0.6); } to { opacity: 1; transform: none; } }
+@keyframes up { from { transform: translateY(100%); } to { transform: none; } }
+@keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+.rise { animation: rise 0.55s cubic-bezier(0.2, 0.8, 0.2, 1) backwards; animation-delay: calc(var(--i) * 70ms); }
+
+.top { display: flex; justify-content: flex-end; height: 40px; }
+.round {
+    width: 40px; height: 40px; border-radius: 50%; font-size: 18px;
+    background: var(--glass); border: 1px solid var(--stroke);
+    display: flex; align-items: center; justify-content: center;
+    transition: transform 0.25s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+.round:active { transform: scale(0.85); }
+
+.clock { text-align: center; margin: 4px 0 22px; }
+#time { font-size: 64px; font-weight: 300; letter-spacing: -2px; line-height: 1; }
+#date { margin-top: 8px; font-size: 14px; color: var(--sub); font-weight: 500; }
+
+.search {
+    display: flex; align-items: center; gap: 10px; color: var(--sub);
+    background: var(--glass); border: 1px solid var(--stroke);
+    border-radius: 30px; padding: 6px 6px 6px 18px; margin-bottom: 18px;
+    transition: transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1), border-color 0.2s, box-shadow 0.2s;
+}
+.search:focus-within {
+    transform: scale(1.02); border-color: var(--accent);
+    box-shadow: 0 0 0 3px rgba(52, 130, 255, 0.2);
+}
+.search input {
+    flex: 1; min-width: 0; background: transparent; border: 0; outline: 0;
+    color: var(--text); font-size: 16px; padding: 12px 0;
+}
+.search input::placeholder { color: var(--sub); }
+.go {
+    width: 42px; height: 42px; border: 0; border-radius: 50%;
+    background: var(--accent); color: #fff; font-size: 18px; font-weight: 700;
+    transition: transform 0.25s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+.go:active { transform: scale(0.85); }
+
+.stats {
+    display: flex; background: var(--glass); border: 1px solid var(--stroke);
+    border-radius: 22px; padding: 14px 6px; margin-bottom: 26px;
+}
+.stat { flex: 1; text-align: center; }
+.stat + .stat { border-left: 1px solid var(--stroke); }
+.stat b { display: block; font-size: 20px; font-weight: 700; }
+.stat span { font-size: 11px; color: var(--sub); }
+
+.sechead { display: flex; justify-content: space-between; align-items: center; margin: 0 4px 14px; min-height: 28px; }
+.sec { font-size: 12px; font-weight: 700; letter-spacing: 0.08em; color: var(--sub); }
+.done {
+    display: none; border: 0; border-radius: 14px; padding: 6px 14px;
+    background: var(--accent); color: #fff; font-weight: 700; font-size: 12px;
+}
+
+.grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 20px 8px; }
+.app {
+    position: relative; display: flex; flex-direction: column; align-items: center;
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+    animation: pop 0.45s cubic-bezier(0.34, 1.56, 0.64, 1) backwards;
+    animation-delay: var(--d, 0ms);
+    transition: transform 0.25s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+.app:active { transform: scale(0.9); }
+.ic {
+    width: 58px; height: 58px; border-radius: 19px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 22px; font-weight: 800; color: #fff;
+    background: linear-gradient(135deg, hsl(var(--h1), 82%, 64%), hsl(var(--h2), 80%, 48%));
+    box-shadow: 0 6px 14px hsla(var(--h1), 80%, 45%, 0.28);
+}
+.add .ic {
+    background: var(--glass); border: 1.5px dashed var(--sub);
+    color: var(--sub); box-shadow: none; font-size: 28px; font-weight: 300;
+}
+.lb {
+    margin-top: 8px; font-size: 12px; font-weight: 600; max-width: 100%;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: center;
+}
+.x {
+    display: none; position: absolute; top: -6px; left: calc(50% - 36px);
+    width: 22px; height: 22px; border-radius: 50%; border: 0; padding: 0;
+    background: #ff3b30; color: #fff; font-size: 11px; z-index: 2;
+}
+.edit .x { display: block; animation: pop 0.3s cubic-bezier(0.34, 1.56, 0.64, 1) backwards; }
+.edit .add { display: none; }
+
+.foot { text-align: center; margin-top: 36px; font-size: 11px; color: var(--sub); }
+
+.modal {
+    display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.5);
+    align-items: flex-end; justify-content: center; animation: fade 0.2s ease;
+}
+.sheet {
+    width: 100%; max-width: 520px; background: var(--sheet); color: var(--text);
+    border-radius: 28px 28px 0 0; padding: 14px 20px 28px;
+    animation: up 0.4s cubic-bezier(0.2, 0.9, 0.25, 1);
+}
+.grab { width: 40px; height: 4px; border-radius: 2px; background: var(--sub); opacity: 0.4; margin: 0 auto 16px; }
+.sheet h3 { margin: 0 0 14px; font-size: 18px; }
+.sheet input {
+    width: 100%; padding: 14px; margin-bottom: 12px; border-radius: 16px; border: 1px solid var(--stroke);
+    background: var(--field); color: var(--text); font-size: 16px; outline: none;
+}
+.btns { display: flex; gap: 10px; }
+.btns button {
+    flex: 1; padding: 14px; border-radius: 16px; border: 0; font-weight: 700; font-size: 15px;
+    transition: transform 0.2s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+.btns button:active { transform: scale(0.94); }
+
+@media (prefers-reduced-motion: reduce) {
+    * { animation: none !important; transition: none !important; }
+}
+</style>
+</head>
+<body class="$bodyClass" $bodyStyle>
+    <div class="top rise" style="--i:0">
+        <div class="round" onclick="ZeroHome.pickWallpaper()">🖼</div>
+    </div>
+
+    <div class="clock rise" style="--i:1">
+        <div id="time">--:--</div>
+        <div id="date"></div>
+    </div>
+
+    <form class="search rise" style="--i:2" onsubmit="event.preventDefault(); ZeroHome.openUrl(document.getElementById('q').value);">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg>
+        <input id="q" type="text" placeholder="Search Google or enter URL" autocomplete="off">
+        <button class="go" type="submit">→</button>
+    </form>
+
+    <div class="stats glass rise" style="--i:3">
+        <div class="stat"><b>$blocked</b><span>blocked</span></div>
+        <div class="stat"><b>$popups</b><span>popups stopped</span></div>
+        <div class="stat"><b>$rules</b><span>rules</span></div>
+    </div>
+
+    <div class="sechead rise" style="--i:4">
+        <div class="sec">QUICK SITES</div>
+        <button id="done" class="done" onclick="setEdit(false)">Done</button>
+    </div>
+
+    <div id="grid" class="grid">
+        $cardsHtml
+        <div class="app add" onclick="openAddModal()">
+            <div class="ic">+</div>
+            <div class="lb">Add site</div>
+        </div>
+    </div>
+
+    <div class="foot rise" style="--i:6">Hold a site to edit  •  Immersive • Ad-Free • Fast</div>
+
+    <div id="addModal" class="modal" onclick="if(event.target===this)closeAddModal()">
+        <div class="sheet">
+            <div class="grab"></div>
+            <h3>Add homepage shortcut</h3>
+            <input id="bmTitle" type="text" placeholder="Name (e.g. Manga)">
+            <input id="bmUrl" type="text" placeholder="Site URL (e.g. atsu.moe)">
+            <div class="btns">
+                <button style="background:var(--field);color:var(--text)" onclick="closeAddModal()">Cancel</button>
+                <button id="saveBmBtn" style="background:#3482ff;color:#fff" onclick="saveNewBm()">Save</button>
             </div>
+        </div>
+    </div>
 
-            <div class="brand">
-                <h1>ZERO</h1>
-                <p>Immersive • Ad-Free • Fast</p>
-            </div>
+    <script>
+        var editing = false;
+        var pressTimer = null;
+        var isSavingBm = false;
 
-            <form class="search-box" onsubmit="event.preventDefault(); ZeroHome.openUrl(document.getElementById('q').value);">
-                <input id="q" type="text" placeholder="Search Google or enter URL..." autocomplete="off">
-                <button type="submit">Go</button>
-            </form>
+        function tick() {
+            var d = new Date();
+            document.getElementById('time').textContent =
+                d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+            document.getElementById('date').textContent =
+                d.toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long' });
+        }
+        tick();
+        setInterval(tick, 15000);
 
-            <div class="grid">
-                $cardsHtml
-                <div class="card" onclick="openAddModal()">
-                    <div class="icon">+</div>
-                    <div class="label">Add Site</div>
-                </div>
-            </div>
+        function setEdit(on) {
+            editing = on;
+            document.getElementById('grid').classList.toggle('edit', on);
+            document.getElementById('done').style.display = on ? 'block' : 'none';
+        }
 
-            <div id="addModal" class="modal" onclick="if(event.target===this)closeAddModal()">
-                <div class="modal-card">
-                    <h3>Add Homepage Shortcut</h3>
-                    <input id="bmTitle" type="text" placeholder="Name (e.g. Manga)">
-                    <input id="bmUrl" type="text" placeholder="Site URL (e.g. atsu.moe)">
-                    <div class="modal-actions">
-                        <button style="background:#2c323f;color:#fff" onclick="closeAddModal()">Cancel</button>
-                        <button id="saveBmBtn" style="background:#24C16B;color:#fff" onclick="saveNewBm()">Save</button>
-                    </div>
-                </div>
-            </div>
+        var apps = document.querySelectorAll('.app[data-url]');
+        for (var i = 0; i < apps.length; i++) {
+            (function(el) {
+                el.addEventListener('touchstart', function() {
+                    pressTimer = setTimeout(function() {
+                        setEdit(true);
+                        if (navigator.vibrate) navigator.vibrate(12);
+                    }, 500);
+                }, { passive: true });
+                ['touchend', 'touchmove', 'touchcancel'].forEach(function(ev) {
+                    el.addEventListener(ev, function() { clearTimeout(pressTimer); }, { passive: true });
+                });
+                el.addEventListener('click', function() {
+                    if (editing) return;
+                    ZeroHome.openUrl(el.getAttribute('data-url'));
+                });
+                el.addEventListener('contextmenu', function(e) { e.preventDefault(); });
+            })(apps[i]);
+        }
+        document.addEventListener('click', function(e) {
+            if (editing && !e.target.closest('.app') && !e.target.closest('.done')) setEdit(false);
+        });
 
-            <script>
-                let isSavingBm = false;
-                function openAddModal() {
-                    isSavingBm = false;
-                    const btn = document.getElementById('saveBmBtn');
-                    btn.disabled = false;
-                    btn.style.opacity = '1';
-                    btn.textContent = 'Save';
-                    document.getElementById('bmTitle').value = '';
-                    document.getElementById('bmUrl').value = '';
-                    document.getElementById('addModal').style.display = 'flex';
-                }
-                function closeAddModal() {
-                    document.getElementById('addModal').style.display = 'none';
-                }
-                function saveNewBm() {
-                    if (isSavingBm) return;
-                    const t = document.getElementById('bmTitle').value;
-                    const u = document.getElementById('bmUrl').value;
-                    if (!u.trim()) return;
-                    isSavingBm = true;
-                    const btn = document.getElementById('saveBmBtn');
-                    btn.disabled = true;
-                    btn.style.opacity = '0.6';
-                    btn.textContent = 'Saved ✓';
-                    closeAddModal();
-                    ZeroHome.addBookmark(t, u);
-                }
-            </script>
-        </body>
-        </html>
-        """.trimIndent()
+        function openAddModal() {
+            isSavingBm = false;
+            var btn = document.getElementById('saveBmBtn');
+            btn.disabled = false;
+            btn.style.opacity = '1';
+            btn.textContent = 'Save';
+            document.getElementById('bmTitle').value = '';
+            document.getElementById('bmUrl').value = '';
+            document.getElementById('addModal').style.display = 'flex';
+        }
+        function closeAddModal() {
+            document.getElementById('addModal').style.display = 'none';
+        }
+        function saveNewBm() {
+            if (isSavingBm) return;
+            var t = document.getElementById('bmTitle').value;
+            var u = document.getElementById('bmUrl').value;
+            if (!u.trim()) return;
+            isSavingBm = true;
+            var btn = document.getElementById('saveBmBtn');
+            btn.disabled = true;
+            btn.style.opacity = '0.6';
+            btn.textContent = 'Saved ✓';
+            closeAddModal();
+            ZeroHome.addBookmark(t, u);
+        }
+    </script>
+</body>
+</html>
+"""
     }
 
     private fun openHyperSettingsDialog() {
