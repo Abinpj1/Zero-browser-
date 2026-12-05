@@ -25,6 +25,8 @@ import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import androidx.core.view.WindowInsetsCompat
 import org.json.JSONArray
 import org.json.JSONObject
@@ -124,38 +126,123 @@ class MainActivity : AppCompatActivity() {
         (function() {
             if (window.__zeroMediaHooked) return;
             window.__zeroMediaHooked = true;
-            const checkAndReport = (u) => {
+
+            var seen = {};
+            var staticExt = /\.(js|css|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|json|html?|ts|m4s|vtt|srt)(\?|$)/i;
+
+            var report = function(abs) {
                 try {
-                    if (!u || typeof u !== 'string') return;
-                    const abs = new URL(u, location.href).href;
-                    if (!abs.startsWith('http')) return;
-                    const l = abs.toLowerCase();
-                    if (l.includes('googlevideo.com') || l.includes('youtube.com')) return;
-                    if (l.includes('.m3u8') || l.includes('.mp4') || l.includes('.mpd') ||
-                        l.includes('/manifest') || l.includes('/master') || l.includes('/playlist')) {
-                        if (window.ZeroHome && window.ZeroHome.reportMedia) {
-                            window.ZeroHome.reportMedia(abs, location.href);
-                        }
+                    if (!abs || abs.indexOf('http') !== 0 || seen[abs]) return;
+                    var l = abs.toLowerCase();
+                    if (l.indexOf('googlevideo.com') !== -1 || l.indexOf('youtube.com') !== -1) return;
+                    if (window.ZeroHome && window.ZeroHome.reportMedia) {
+                        seen[abs] = 1;
+                        window.ZeroHome.reportMedia(abs, location.href);
                     }
                 } catch (e) {}
             };
-            const origFetch = window.fetch;
+
+            var absolute = function(u) {
+                try {
+                    if (!u) return null;
+                    return new URL(String(u), location.href).href;
+                } catch (e) {
+                    return null;
+                }
+            };
+
+            var check = function(u) {
+                var abs = absolute(u);
+                if (!abs) return;
+                var l = abs.toLowerCase();
+                if (l.indexOf('.m3u8') !== -1 || l.indexOf('.mp4') !== -1 || l.indexOf('.mpd') !== -1 ||
+                    l.indexOf('/manifest') !== -1 || l.indexOf('/master') !== -1 || l.indexOf('/playlist') !== -1) {
+                    report(abs);
+                }
+            };
+
+            var isPlaylistType = function(ct) {
+                return /mpegurl|dash\+xml/i.test(ct || '');
+            };
+
+            // Looks at the first bytes of a response to find playlists that hide behind odd file names
+            var peek = function(res, abs) {
+                try {
+                    if (!res.body) return;
+                    var c = res.clone();
+                    if (!c.body || !c.body.getReader) return;
+                    var rd = c.body.getReader();
+                    rd.read().then(function(r) {
+                        try {
+                            if (r && r.value) {
+                                var s = '';
+                                var n = Math.min(7, r.value.length);
+                                for (var i = 0; i < n; i++) s += String.fromCharCode(r.value[i]);
+                                if (s === '#EXTM3U') report(abs);
+                            }
+                            rd.cancel();
+                        } catch (e) {}
+                    }).catch(function() {});
+                } catch (e) {}
+            };
+
+            var origFetch = window.fetch;
             if (origFetch) {
                 window.fetch = function(input, init) {
-                    checkAndReport(typeof input === 'string' ? input : (input && input.url));
-                    return origFetch.apply(this, arguments);
+                    var abs = absolute(typeof input === 'string' ? input : (input && input.url));
+                    if (abs) check(abs);
+                    var p = origFetch.apply(this, arguments);
+                    try {
+                        p.then(function(res) {
+                            try {
+                                var ct = res.headers.get('content-type') || '';
+                                var finalUrl = res.url || abs;
+                                if (isPlaylistType(ct)) {
+                                    report(finalUrl);
+                                } else if (finalUrl && !staticExt.test(finalUrl) &&
+                                           (ct === '' || /text\/plain|octet-stream/i.test(ct))) {
+                                    peek(res, finalUrl);
+                                }
+                            } catch (e) {}
+                        }).catch(function() {});
+                    } catch (e) {}
+                    return p;
                 };
             }
-            const origOpen = XMLHttpRequest.prototype.open;
+
+            var origOpen = XMLHttpRequest.prototype.open;
             XMLHttpRequest.prototype.open = function(method, url) {
-                checkAndReport(url);
+                var self = this;
+                var abs = absolute(url);
+                if (abs) check(abs);
+                try {
+                    this.addEventListener('readystatechange', function() {
+                        try {
+                            if (self.readyState === 2) {
+                                if (isPlaylistType(self.getResponseHeader('content-type'))) report(abs);
+                            } else if (self.readyState === 4 && abs && !staticExt.test(abs) &&
+                                       (self.responseType === '' || self.responseType === 'text')) {
+                                var len = parseInt(self.getResponseHeader('content-length') || '0', 10);
+                                if (len < 2000000 && typeof self.responseText === 'string' &&
+                                    self.responseText.indexOf('#EXTM3U') === 0) {
+                                    report(abs);
+                                }
+                            }
+                        } catch (e) {}
+                    });
+                } catch (e) {}
                 return origOpen.apply(this, arguments);
             };
-            setInterval(() => {
-                document.querySelectorAll('video, source').forEach(el => {
-                    if (el.currentSrc) checkAndReport(el.currentSrc);
-                    if (el.src) checkAndReport(el.src);
-                });
+
+            setInterval(function() {
+                try {
+                    if (document.hidden) return;
+                    var els = document.querySelectorAll('video, source');
+                    for (var i = 0; i < els.length; i++) {
+                        if (els[i].currentSrc) check(els[i].currentSrc);
+                        if (els[i].src) check(els[i].src);
+                    }
+                } catch (e) {}
             }, 2000);
         })();
     """.trimIndent()
@@ -962,6 +1049,14 @@ class MainActivity : AppCompatActivity() {
         lastBarToggleTime = now
         barsVisible = show
 
+        val density = resources.displayMetrics.density
+        val tDp = if (show) ((topBar.height / density).toInt()).coerceAtLeast(56) else 0
+        val bDp = if (show) ((bottomBar.height / density).toInt()).coerceAtLeast(52) else 0
+        currentTab()?.webView?.evaluateJavascript(
+            "window.__zeroOffset && window.__zeroOffset($tDp, $bDp);",
+            null
+        )
+
         val topTarget = if (show) 0f else -topBar.height.toFloat()
         val bottomTarget = if (show) 0f else bottomBar.height.toFloat()
         val interp = DecelerateInterpolator()
@@ -1004,6 +1099,95 @@ class MainActivity : AppCompatActivity() {
             })();
         """.trimIndent()
         view?.evaluateJavascript(js, null)
+
+        // Pages like YouTube and Google keep their search header "fixed" at the very top.
+        // Our top bar covers that spot, so this moves such headers down below the bar
+        // (and fixed bottom menus up above the bottom bar).
+        val fixJs = """
+            (function() {
+                if (window.__zeroFixInstalled) {
+                    if (window.__zeroOffset) window.__zeroOffset(${topDp}, ${botDp});
+                    return;
+                }
+                window.__zeroFixInstalled = true;
+                var fullTop = ${topDp};
+                var fullBot = ${botDp};
+                var curTop = fullTop;
+                var curBot = fullBot;
+                var adjusted = [];
+                var px = function(v) { var n = parseFloat(v); return isNaN(n) ? null : n; };
+
+                var applyOffset = function(e) {
+                    if (e.__zt !== undefined) e.style.setProperty('top', (e.__zt + curTop) + 'px', 'important');
+                    if (e.__zb !== undefined) e.style.setProperty('bottom', (e.__zb + curBot) + 'px', 'important');
+                };
+
+                var consider = function(e, atTop) {
+                    var steps = 0;
+                    while (e && e !== document.body && e !== document.documentElement && steps < 12) {
+                        steps++;
+                        var cs = getComputedStyle(e);
+                        if (cs.position === 'fixed' || cs.position === 'sticky') {
+                            var r = e.getBoundingClientRect();
+                            if (r.height < window.innerHeight * 0.4 && r.width > window.innerWidth * 0.3) {
+                                if (atTop) {
+                                    var t = px(cs.top);
+                                    if (t !== null && t < fullTop - 4 && e.__zt === undefined) {
+                                        e.__zt = t;
+                                        adjusted.push(e);
+                                        applyOffset(e);
+                                    }
+                                } else {
+                                    var b = px(cs.bottom);
+                                    if (b !== null && b < fullBot - 4 && e.__zb === undefined) {
+                                        e.__zb = b;
+                                        adjusted.push(e);
+                                        applyOffset(e);
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                        e = e.parentElement;
+                    }
+                };
+
+                var scan = function() {
+                    try {
+                        var xs = [0.2, 0.5, 0.8];
+                        var topYs = [8, Math.max(12, fullTop * 0.5)];
+                        for (var i = 0; i < xs.length; i++) {
+                            var x = window.innerWidth * xs[i];
+                            for (var a = 0; a < topYs.length; a++) {
+                                var els = document.elementsFromPoint(x, topYs[a]);
+                                for (var j = 0; j < els.length; j++) consider(els[j], true);
+                            }
+                            var els2 = document.elementsFromPoint(x, window.innerHeight - 8);
+                            for (var k = 0; k < els2.length; k++) consider(els2[k], false);
+                        }
+                    } catch (e) {}
+                };
+
+                var timer = null;
+                var schedule = function(ms) {
+                    clearTimeout(timer);
+                    timer = setTimeout(scan, ms);
+                };
+                window.addEventListener('scroll', function() { schedule(250); }, { passive: true });
+                try {
+                    new MutationObserver(function() { schedule(400); })
+                        .observe(document.documentElement, { childList: true, subtree: true });
+                } catch (e) {}
+                [0, 500, 1500, 3500].forEach(function(ms) { setTimeout(scan, ms); });
+
+                window.__zeroOffset = function(t, b) {
+                    curTop = t;
+                    curBot = b;
+                    for (var i = 0; i < adjusted.length; i++) applyOffset(adjusted[i]);
+                };
+            })();
+        """.trimIndent()
+        view?.evaluateJavascript(fixJs, null)
     }
 
     inner class ZeroHomeBridge(
@@ -1080,6 +1264,11 @@ class MainActivity : AppCompatActivity() {
         val wv = WebView(this).apply {
             val defaultUa = settings.userAgentString
             addJavascriptInterface(ZeroHomeBridge(tabId, defaultUa), "ZeroHome")
+
+            // Hook that also runs inside video iframes, so streams are always found
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                WebViewCompat.addDocumentStartJavaScript(this, mediaSnifferHookJs, setOf("*"))
+            }
 
             setDownloadListener { dlUrl, userAgent, contentDisposition, mimeType, _ ->
                 val cookie = try {
