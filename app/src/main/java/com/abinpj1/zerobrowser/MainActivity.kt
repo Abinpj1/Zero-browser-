@@ -24,6 +24,8 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
@@ -270,58 +272,83 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildMainUi() {
+        val theme = HyperTheme.from(this)
+        val ui = HyperUi(this, theme)
+
         val root = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#F2F4F7"))
+            setBackgroundColor(theme.bg)
         }
 
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#F2F4F7"))
-            elevation = 8f
+            setBackgroundColor(theme.bg)
+            elevation = ui.dpf(2)
         }
 
         val topRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(24, 18, 24, 18)
+            setPadding(ui.dp(12), ui.dp(8), ui.dp(12), ui.dp(8))
         }
 
+        val pillBg = GradientDrawable().apply {
+            setColor(theme.card)
+            cornerRadius = ui.dpf(26)
+            setStroke(ui.dp(1), theme.divider)
+        }
         val pillContainer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = roundBg(Color.WHITE, 50f)
-            elevation = 4f
-            setPadding(24, 8, 20, 8)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            background = pillBg
+            elevation = ui.dpf(2)
+            setPadding(ui.dp(8), 0, ui.dp(6), 0)
+            layoutParams = LinearLayout.LayoutParams(0, ui.dp(48), 1f)
+        }
+
+        // Search bar glows blue and grows a little when you tap it
+        val argb = android.animation.ArgbEvaluator()
+        fun animatePill(focused: Boolean) {
+            val a = android.animation.ValueAnimator.ofFloat(if (focused) 0f else 1f, if (focused) 1f else 0f)
+            a.duration = 220
+            a.addUpdateListener {
+                val f = it.animatedValue as Float
+                pillBg.setStroke(
+                    ui.dp(1) + (f * ui.dp(1)).toInt(),
+                    argb.evaluate(f, theme.divider, theme.accent) as Int
+                )
+            }
+            a.start()
+            pillContainer.animate()
+                .scaleX(if (focused) 1.015f else 1f)
+                .scaleY(if (focused) 1.015f else 1f)
+                .setDuration(200)
+                .setInterpolator(DecelerateInterpolator())
+                .start()
         }
 
         engineBadge = TextView(this).apply {
             text = "G"
             textSize = 14f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#111111"))
+            setTextColor(theme.accent)
             gravity = Gravity.CENTER
-            background = roundBg(Color.parseColor("#EAECEF"), 30f)
-            setPadding(22, 10, 22, 10)
+            background = roundBg((theme.accent and 0x00FFFFFF) or 0x24000000, ui.dpf(17))
+            layoutParams = LinearLayout.LayoutParams(ui.dp(34), ui.dp(34))
         }
 
         urlBar = EditText(this).apply {
             hint = "Search Google or enter URL"
             textSize = 15f
-            setTextColor(Color.parseColor("#111111"))
-            setHintTextColor(Color.parseColor("#8E9299"))
+            setTextColor(theme.text)
+            setHintTextColor(theme.sub)
             setBackgroundColor(Color.TRANSPARENT)
-            setPadding(24, 16, 12, 16)
+            setPadding(ui.dp(10), 0, ui.dp(6), 0)
             isSingleLine = true
+            setSelectAllOnFocus(true)
             imeOptions = EditorInfo.IME_ACTION_GO
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
             setOnFocusChangeListener { _, hasFocus ->
-                pillContainer.animate()
-                    .scaleX(if (hasFocus) 1.02f else 1f)
-                    .scaleY(if (hasFocus) 1.02f else 1f)
-                    .setDuration(160)
-                    .setInterpolator(DecelerateInterpolator())
-                    .start()
+                animatePill(hasFocus)
                 if (hasFocus && isHomeUrl(text.toString())) {
                     setText("")
                 }
@@ -335,14 +362,13 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val reloadQuickBtn = TextView(this).apply {
-            text = "↻"
-            textSize = 18f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#333333"))
-            setPadding(12, 8, 12, 8)
-            attachBounceClick {
-                val tab = currentTab() ?: return@attachBounceClick
+        val reloadQuickBtn = HyperIconView(this, HyperIconView.RELOAD, theme.text).apply {
+            layoutParams = LinearLayout.LayoutParams(ui.dp(38), ui.dp(38))
+            setPadding(ui.dp(9), ui.dp(9), ui.dp(9), ui.dp(9))
+            hyperPress(0.85f)
+            setOnClickListener {
+                animate().rotationBy(360f).setDuration(450).setInterpolator(DecelerateInterpolator()).start()
+                val tab = currentTab() ?: return@setOnClickListener
                 if (isHomeUrl(tab.url)) {
                     loadUrlInTab(tab, HOME_INTERNAL_URL)
                 } else {
@@ -351,11 +377,11 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val shieldQuickBtn = TextView(this).apply {
-            text = "🛡"
-            textSize = 16f
-            setPadding(10, 8, 8, 8)
-            attachBounceClick { openHyperSettingsDialog() }
+        val shieldQuickBtn = HyperIconView(this, HyperIconView.SHIELD, theme.accent).apply {
+            layoutParams = LinearLayout.LayoutParams(ui.dp(38), ui.dp(38))
+            setPadding(ui.dp(9), ui.dp(9), ui.dp(9), ui.dp(9))
+            hyperPress(0.85f)
+            setOnClickListener { openHyperSettingsDialog() }
         }
 
         pillContainer.addView(engineBadge)
@@ -365,8 +391,9 @@ class MainActivity : AppCompatActivity() {
         topRow.addView(pillContainer)
 
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 6)
-            progressTintList = ColorStateList.valueOf(Color.parseColor("#24C16B"))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, ui.dp(3))
+            progressTintList = ColorStateList.valueOf(theme.accent)
+            progressBackgroundTintList = ColorStateList.valueOf(Color.TRANSPARENT)
             max = 100
         }
 
@@ -385,9 +412,9 @@ class MainActivity : AppCompatActivity() {
             textSize = 13f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
-            background = roundBg(Color.parseColor("#181C24"), 44f)
-            elevation = 14f
-            setPadding(34, 18, 34, 18)
+            background = roundBg(Color.parseColor("#181C24"), ui.dpf(22))
+            elevation = ui.dpf(6)
+            setPadding(ui.dp(16), ui.dp(9), ui.dp(16), ui.dp(9))
             alpha = 0f
             translationY = 0f
             visibility = View.GONE
@@ -398,53 +425,55 @@ class MainActivity : AppCompatActivity() {
             textSize = 13f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
-            background = roundBorderBg(Color.parseColor("#181C24"), Color.parseColor("#24C16B"), 44f, 4)
-            elevation = 16f
-            setPadding(32, 18, 32, 18)
+            background = roundBorderBg(Color.parseColor("#181C24"), theme.green, ui.dpf(22), ui.dp(1))
+            elevation = ui.dpf(8)
+            setPadding(ui.dp(16), ui.dp(9), ui.dp(16), ui.dp(9))
             visibility = View.GONE
             attachBounceClick { openDetectedMediaSheet() }
         }
 
+        // BOTTOM BAR: rounded top corners, drawn icons
+        val barRadius = ui.dpf(24)
         bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            setBackgroundColor(Color.WHITE)
-            elevation = 12f
-            setPadding(16, 14, 16, 14)
+            val bg = GradientDrawable()
+            bg.setColor(theme.card)
+            bg.cornerRadii = floatArrayOf(barRadius, barRadius, barRadius, barRadius, 0f, 0f, 0f, 0f)
+            background = bg
+            elevation = ui.dpf(6)
+            setPadding(ui.dp(8), ui.dp(6), ui.dp(8), ui.dp(6))
         }
 
-        fun navIcon(label: String, onClick: () -> Unit) = TextView(this).apply {
-            text = label
-            textSize = 18f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#1A1A1A"))
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setPadding(0, 12, 0, 12)
-            attachBounceClick(onClick)
+        fun navCell(kind: Int, onClick: () -> Unit): FrameLayout {
+            val cell = FrameLayout(this)
+            cell.layoutParams = LinearLayout.LayoutParams(0, ui.dp(48), 1f)
+            val icon = HyperIconView(this, kind, theme.text)
+            cell.addView(icon, FrameLayout.LayoutParams(ui.dp(26), ui.dp(26), Gravity.CENTER))
+            cell.attachBounceClick(onClick)
+            return cell
         }
 
         tabCountBtn = TextView(this).apply {
             text = "1"
-            textSize = 13f
+            textSize = 12f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#111111"))
+            setTextColor(theme.text)
             gravity = Gravity.CENTER
-            background = roundBorderBg(Color.TRANSPARENT, Color.parseColor("#111111"), 16f, 4)
-            layoutParams = LinearLayout.LayoutParams(72, 72)
+            background = roundBorderBg(Color.TRANSPARENT, theme.text, ui.dpf(8), ui.dp(2))
+        }
+
+        val tabCell = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ui.dp(48), 1f)
+            addView(tabCountBtn, FrameLayout.LayoutParams(ui.dp(26), ui.dp(26), Gravity.CENTER))
             attachBounceClick { openTabSwitcherDialog() }
         }
 
-        val tabWrapper = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            addView(tabCountBtn, FrameLayout.LayoutParams(72, 72, Gravity.CENTER))
-        }
-
-        bottomBar.addView(navIcon("‹") { currentTab()?.webView?.takeIf { it.canGoBack() }?.goBack() })
-        bottomBar.addView(navIcon("›") { currentTab()?.webView?.takeIf { it.canGoForward() }?.goForward() })
-        bottomBar.addView(navIcon("⌂") { currentTab()?.let { loadUrlInTab(it, HOME_INTERNAL_URL) } })
-        bottomBar.addView(tabWrapper)
-        bottomBar.addView(navIcon("☰") { openHyperSettingsDialog() })
+        bottomBar.addView(navCell(HyperIconView.BACK) { currentTab()?.webView?.takeIf { it.canGoBack() }?.goBack() })
+        bottomBar.addView(navCell(HyperIconView.FORWARD) { currentTab()?.webView?.takeIf { it.canGoForward() }?.goForward() })
+        bottomBar.addView(navCell(HyperIconView.HOME) { currentTab()?.let { loadUrlInTab(it, HOME_INTERNAL_URL) } })
+        bottomBar.addView(tabCell)
+        bottomBar.addView(navCell(HyperIconView.MENU) { openMainMenuSheet() })
 
         root.addView(webContainer)
         root.addView(
@@ -462,8 +491,8 @@ class MainActivity : AppCompatActivity() {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM or Gravity.END
             ).apply {
-                rightMargin = 32
-                bottomMargin = 165
+                rightMargin = ui.dp(14)
+                bottomMargin = ui.dp(96)
             }
         )
         root.addView(
@@ -474,7 +503,213 @@ class MainActivity : AppCompatActivity() {
             bottomBar,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM)
         )
+
+        // Keep the bars clear of the status bar and the gesture/navigation bar
+        ViewCompat.setOnApplyWindowInsetsListener(root) { _, wi ->
+            val bars = wi.getInsets(WindowInsetsCompat.Type.systemBars())
+            topBar.setPadding(0, bars.top, 0, 0)
+            bottomBar.setPadding(ui.dp(8), ui.dp(6), ui.dp(8), ui.dp(6) + bars.bottom)
+            wi
+        }
+
         setContentView(root)
+    }
+
+    private fun addCurrentPageToHome() {
+        val tab = currentTab()
+        if (tab != null && !isHomeUrl(tab.url) && tab.url.startsWith("http")) {
+            val list = getBookmarks().toMutableList()
+            val alreadyExists = list.any { it.url.trimEnd('/').equals(tab.url.trimEnd('/'), ignoreCase = true) }
+            if (!alreadyExists) {
+                list.add(BookmarkItem(tab.title.take(18), tab.url))
+                saveBookmarks(list)
+                reloadHomeTabs()
+                Toast.makeText(this, "Added to Home bookmarks", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "Already bookmarked", Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            Toast.makeText(this, "Open a website first", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun shareCurrentPage() {
+        val tab = currentTab()
+        if (tab == null || isHomeUrl(tab.url) || !tab.url.startsWith("http")) {
+            Toast.makeText(this, "Open a website first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val send = Intent(Intent.ACTION_SEND)
+        send.type = "text/plain"
+        send.putExtra(Intent.EXTRA_TEXT, tab.url)
+        send.putExtra(Intent.EXTRA_SUBJECT, tab.title)
+        startActivity(Intent.createChooser(send, "Share page"))
+    }
+
+    // MAIN MENU: slides up from the bottom, tiles pop in one by one
+    private fun openMainMenuSheet() {
+        val theme = HyperTheme.from(this)
+        val ui = HyperUi(this, theme)
+        val dialog = Dialog(this)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+
+        val r = ui.dpf(28)
+        val sheet = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val bg = GradientDrawable()
+            bg.setColor(theme.bg)
+            bg.cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
+            background = bg
+            setPadding(ui.dp(16), ui.dp(10), ui.dp(16), ui.dp(28))
+        }
+
+        val handleLp = LinearLayout.LayoutParams(ui.dp(40), ui.dp(4))
+        handleLp.gravity = Gravity.CENTER_HORIZONTAL
+        handleLp.bottomMargin = ui.dp(14)
+        val handle = View(this).apply {
+            background = roundBg(theme.trackOff, ui.dpf(2))
+            layoutParams = handleLp
+        }
+        sheet.addView(handle)
+
+        val webTab = currentTab()?.takeIf { !isHomeUrl(it.url) && it.url.startsWith("http") }
+        val pageTitle = TextView(this).apply {
+            text = webTab?.title ?: "Zero Browser"
+            textSize = 17f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(theme.text)
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(ui.dp(6), 0, ui.dp(6), 0)
+        }
+        val pageHost = TextView(this).apply {
+            text = webTab?.let { Uri.parse(it.url).host } ?: "Quick menu"
+            textSize = 13f
+            setTextColor(theme.sub)
+            maxLines = 1
+            setPadding(ui.dp(6), ui.dp(2), ui.dp(6), ui.dp(14))
+        }
+        sheet.addView(pageTitle)
+        sheet.addView(pageHost)
+
+        val tiles = mutableListOf<View>()
+
+        fun closeThen(after: () -> Unit) {
+            sheet.animate()
+                .translationY(ui.dp(360).toFloat())
+                .setDuration(220)
+                .setInterpolator(android.view.animation.AccelerateInterpolator())
+                .withEndAction {
+                    dialog.dismiss()
+                    after()
+                }
+                .start()
+        }
+
+        fun makeTile(emoji: String, tint: Int, label: String): Triple<LinearLayout, TextView, TextView> {
+            val tile = LinearLayout(this)
+            tile.orientation = LinearLayout.VERTICAL
+            tile.gravity = Gravity.CENTER_HORIZONTAL
+            tile.setPadding(0, ui.dp(8), 0, ui.dp(8))
+            tile.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+
+            val badge = TextView(this)
+            badge.text = emoji
+            badge.textSize = 22f
+            badge.gravity = Gravity.CENTER
+            badge.background = roundBg((tint and 0x00FFFFFF) or 0x2E000000, ui.dpf(16))
+            badge.layoutParams = LinearLayout.LayoutParams(ui.dp(52), ui.dp(52))
+
+            val lab = TextView(this)
+            lab.text = label
+            lab.textSize = 12f
+            lab.setTextColor(theme.text)
+            lab.gravity = Gravity.CENTER
+            lab.maxLines = 1
+            lab.setPadding(0, ui.dp(6), 0, 0)
+
+            tile.addView(badge)
+            tile.addView(lab)
+            tiles.add(tile)
+            return Triple(tile, badge, lab)
+        }
+
+        val gridCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundBg(theme.card, ui.dpf(22))
+            setPadding(ui.dp(6), ui.dp(10), ui.dp(6), ui.dp(10))
+        }
+        val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+
+        row1.addView(makeTile("➕", theme.blue, "New tab").first.apply {
+            attachBounceClick { closeThen { createNewTab(HOME_INTERNAL_URL, isPrivate = false) } }
+        })
+        row1.addView(makeTile("🕶️", theme.purple, "Private").first.apply {
+            attachBounceClick { closeThen { createNewTab(HOME_INTERNAL_URL, isPrivate = true) } }
+        })
+        row1.addView(makeTile("🔖", theme.orange, "Bookmark").first.apply {
+            attachBounceClick { closeThen { addCurrentPageToHome() } }
+        })
+        row1.addView(makeTile("📤", theme.teal, "Share").first.apply {
+            attachBounceClick { closeThen { shareCurrentPage() } }
+        })
+
+        row2.addView(makeTile("📥", theme.blue, "Downloads").first.apply {
+            attachBounceClick { closeThen { openDownloadsScreen() } }
+        })
+        row2.addView(makeTile("🕘", theme.purple, "History").first.apply {
+            attachBounceClick { closeThen { openHistoryDialog() } }
+        })
+
+        val abColor = if (adBlockOn) theme.green else theme.gray
+        val (abTile, abBadge, abLabel) = makeTile("🛡️", abColor, if (adBlockOn) "Adblock on" else "Adblock off")
+        abTile.attachBounceClick {
+            adBlockOn = !adBlockOn
+            val c = if (adBlockOn) theme.green else theme.gray
+            abBadge.background = roundBg((c and 0x00FFFFFF) or 0x2E000000, ui.dpf(16))
+            abLabel.text = if (adBlockOn) "Adblock on" else "Adblock off"
+            currentTab()?.webView?.reload()
+        }
+        row2.addView(abTile)
+
+        row2.addView(makeTile("⚙️", theme.gray, "Settings").first.apply {
+            attachBounceClick { closeThen { openHyperSettingsDialog() } }
+        })
+
+        gridCard.addView(row1)
+        gridCard.addView(row2)
+        sheet.addView(gridCard)
+
+        dialog.setContentView(sheet)
+        dialog.window?.apply {
+            setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            setGravity(Gravity.BOTTOM)
+            setDimAmount(0.4f)
+            attributes = attributes.apply { windowAnimations = 0 }
+        }
+
+        sheet.translationY = ui.dp(360).toFloat()
+        dialog.show()
+        sheet.animate()
+            .translationY(0f)
+            .setDuration(420)
+            .setInterpolator(DecelerateInterpolator(2.4f))
+            .start()
+        tiles.forEachIndexed { i, tile ->
+            tile.alpha = 0f
+            tile.scaleX = 0.6f
+            tile.scaleY = 0.6f
+            tile.animate()
+                .alpha(1f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setStartDelay(140L + i * 35L)
+                .setDuration(320)
+                .setInterpolator(OvershootInterpolator(1.8f))
+                .start()
+        }
     }
 
     private fun updateMediaPillForCurrentTab() {
@@ -882,7 +1117,7 @@ class MainActivity : AppCompatActivity() {
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
                     if (currentTab()?.webView == view) {
                         progressBar.visibility = if (newProgress < 100) View.VISIBLE else View.GONE
-                        progressBar.progress = newProgress
+                        progressBar.setProgress(newProgress, true)
                     }
                     if (newProgress in 20..100 && !isHomeUrl(currentTab()?.url)) {
                         view?.evaluateJavascript(mediaSnifferHookJs, null)
