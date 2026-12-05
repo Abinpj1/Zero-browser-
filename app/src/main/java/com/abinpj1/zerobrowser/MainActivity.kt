@@ -1415,267 +1415,230 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openHyperSettingsDialog() {
-        val dialog = Dialog(this, android.R.style.Theme_DeviceDefault_Light_NoActionBar_Fullscreen)
+        val theme = HyperTheme.from(this)
+        val ui = HyperUi(this, theme)
+        val dialog = Dialog(
+            this,
+            if (theme.dark) android.R.style.Theme_DeviceDefault_NoActionBar_Fullscreen
+            else android.R.style.Theme_DeviceDefault_Light_NoActionBar_Fullscreen
+        )
+        dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(theme.bg))
+
         val scroll = ScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#F2F4F7"))
+            setBackgroundColor(theme.bg)
+            isVerticalScrollBarEnabled = false
+            clipToPadding = false
+        }
+        scroll.setOnApplyWindowInsetsListener { v, insets ->
+            v.setPadding(0, insets.systemWindowInsetTop, 0, insets.systemWindowInsetBottom)
+            insets
         }
         val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(40, 36, 40, 60)
+            setPadding(ui.dp(16), ui.dp(12), ui.dp(16), ui.dp(40))
         }
+        val closeSettings = { ui.animateOut(scroll) { dialog.dismiss() } }
 
+        // HEADER: back button + large title
         val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, 32)
+            orientation = LinearLayout.VERTICAL
         }
         val backBtn = TextView(this).apply {
             text = "‹"
-            textSize = 24f
+            textSize = 26f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#111111"))
+            setTextColor(theme.text)
             gravity = Gravity.CENTER
-            background = roundBg(Color.WHITE, 45f)
-            layoutParams = LinearLayout.LayoutParams(96, 96)
-            attachBounceClick { dialog.dismiss() }
+            background = roundBg(theme.card, ui.dpf(22))
+            layoutParams = LinearLayout.LayoutParams(ui.dp(44), ui.dp(44))
+            hyperPress(0.88f)
+            setOnClickListener { closeSettings() }
         }
         val titleTv = TextView(this).apply {
-            text = "Privacy & Settings"
-            textSize = 19f
+            text = "Settings"
+            textSize = 32f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#111111"))
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setTextColor(theme.text)
+            setPadding(ui.dp(4), ui.dp(18), 0, ui.dp(16))
         }
-        val spacer = View(this).apply { layoutParams = LinearLayout.LayoutParams(96, 96) }
         header.addView(backBtn)
         header.addView(titleTv)
-        header.addView(spacer)
         page.addView(header)
 
-        fun sectionHeader(label: String) {
-            page.addView(TextView(this).apply {
-                text = label
-                textSize = 12f
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor("#7A808A"))
-                letterSpacing = 0.08f
-                setPadding(24, 28, 0, 14)
-            })
-        }
+        // HERO CARD
+        val hero = HeroCard(ui)
+        hero.bind(adBlock.threatsBlocked.get(), adBlock.popupsBlocked.get(), adBlock.ruleCount())
+        page.addView(hero, ui.cardParams(4))
 
-        fun hyperCard(): LinearLayout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = roundBg(Color.WHITE, 44f)
-            setPadding(36, 12, 36, 12)
-        }
+        // SHIELDS
+        page.addView(ui.section("MAX ADBLOCK & SHIELDS"))
+        val blockingCard = ui.card()
+        blockingCard.addRow(ui.toggleRow("🛡️", theme.blue, "Max Adblock + YT Skip", "Blocks ads, trackers and YouTube ads", adBlockOn) {
+            adBlockOn = it
+            currentTab()?.webView?.reload()
+        })
+        blockingCard.addRow(ui.toggleRow("🚫", theme.red, "Aggressive popup/tab guard", "Stops redirects and popup tabs", popupBlockOn) {
+            popupBlockOn = it
+        })
+        blockingCard.addRow(ui.toggleRow("🍪", theme.orange, "Block 3rd-party cookies", "Stops cross-site tracking", block3pCookies) { enabled ->
+            block3pCookies = enabled
+            tabs.forEach { CookieManager.getInstance().setAcceptThirdPartyCookies(it.webView, !enabled) }
+        })
+        page.addView(blockingCard, ui.cardParams())
 
-        fun toggleRow(title: String, initial: Boolean, onToggle: (Boolean) -> Unit): LinearLayout {
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, 26, 0, 26)
-            }
-            val tv = TextView(this).apply {
-                text = title
-                textSize = 16f
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor("#141414"))
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            }
-            val sw = Switch(this).apply {
-                isChecked = initial
-                thumbTintList = ColorStateList.valueOf(Color.WHITE)
-                trackTintList = ColorStateList(
-                    arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
-                    intArrayOf(Color.parseColor("#24C16B"), Color.parseColor("#D5D9E0"))
-                )
-                setOnCheckedChangeListener { _, checked -> onToggle(checked) }
-            }
-            row.addView(tv)
-            row.addView(sw)
-            return row
-        }
-
-        fun valueRow(title: String, value: String, onClick: (() -> Unit)? = null): Pair<LinearLayout, TextView> {
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, 26, 0, 26)
-                if (onClick != null) setOnClickListener { onClick() }
-            }
-            val tv = TextView(this).apply {
-                text = title
-                textSize = 16f
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor("#141414"))
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            }
-            val valTv = TextView(this).apply {
-                text = value
-                textSize = 15f
-                setTextColor(Color.parseColor("#6E737D"))
-            }
-            row.addView(tv)
-            row.addView(valTv)
-            return Pair(row, valTv)
-        }
-
-        // HOMEPAGE CARD
-        sectionHeader("HOMEPAGE")
-        val homeCard = hyperCard().apply {
-            addView(valueRow("Add current page to Home", "Bookmark") {
-                val tab = currentTab()
-                if (tab != null && !isHomeUrl(tab.url) && tab.url.startsWith("http")) {
-                    val list = getBookmarks().toMutableList()
-                    val alreadyExists = list.any { it.url.trimEnd('/').equals(tab.url.trimEnd('/'), ignoreCase = true) }
-                    if (!alreadyExists) {
-                        list.add(BookmarkItem(tab.title.take(18), tab.url))
-                        saveBookmarks(list)
-                        reloadHomeTabs()
-                        Toast.makeText(this@MainActivity, "Added to Home bookmarks", Toast.LENGTH_SHORT).show()
-                    } else {
-                        Toast.makeText(this@MainActivity, "Already bookmarked", Toast.LENGTH_SHORT).show()
-                    }
-                } else {
-                    Toast.makeText(this@MainActivity, "Open a website first", Toast.LENGTH_SHORT).show()
-                }
-            }.first)
-            addView(valueRow("Homepage wallpaper", "Pick from gallery") {
-                dialog.dismiss()
-                pickWallpaperLauncher.launch("image/*")
-            }.first)
-        }
-        page.addView(homeCard)
-
-        // BLOCKING CARD
-        sectionHeader("MAX ADBLOCK & SHIELDS")
-        val blockingCard = hyperCard().apply {
-            addView(toggleRow("Max Adblock + YT Skip", adBlockOn) {
-                adBlockOn = it
-                currentTab()?.webView?.reload()
-            })
-            addView(toggleRow("Aggressive popup/tab guard", popupBlockOn) { popupBlockOn = it })
-            addView(toggleRow("Block 3rd-party cookies", block3pCookies) { enabled ->
-                block3pCookies = enabled
-                tabs.forEach { CookieManager.getInstance().setAcceptThirdPartyCookies(it.webView, !enabled) }
-            })
-        }
-        page.addView(blockingCard)
-
-        // SECURITY CARD
-        sectionHeader("SECURITY")
-        val secCard = hyperCard().apply {
-            addView(toggleRow("Lock private tabs", lockPrivateTabs) { lockPrivateTabs = it })
-        }
-        page.addView(secCard)
-
-        // FILTERS CARD
-        sectionHeader("FILTERS")
+        // FILTER LISTS
+        page.addView(ui.section("FILTER LISTS"))
         lateinit var ruleValTv: TextView
         lateinit var updatedValTv: TextView
-        val filtersCard = hyperCard().apply {
-            addView(valueRow("Threats & ads blocked", adBlock.threatsBlocked.get().toString()).first)
-            addView(valueRow("Popups & redirects stopped", adBlock.popupsBlocked.get().toString()).first)
-            val (rRow, rTv) = valueRow("Filter rules", adBlock.ruleCount().toString())
-            ruleValTv = rTv
-            addView(rRow)
-
-            val (uRow, uTv) = valueRow("Sync OISD filter list", adBlock.lastUpdatedText()) {
-                updatedValTv.text = "Syncing..."
-                adBlock.updateFiltersFromOisd { ok, count ->
+        val descriptions = mapOf(
+            "oisd_small" to "Balanced. Fewest broken sites.",
+            "hagezi_light" to "Ads and trackers.",
+            "hagezi_pro" to "Maximum blocking. Uses more memory.",
+            "oisd_big" to "Large list. More rules, more memory."
+        )
+        val listsCard = ui.card()
+        for (fl in AdBlockEngine.FILTER_LISTS) {
+            listsCard.addRow(ui.toggleRow("📋", theme.purple, fl.name, descriptions[fl.id], adBlock.isListEnabled(fl.id)) { on ->
+                adBlock.setListEnabled(fl.id, on) {
                     runOnUiThread {
-                        ruleValTv.text = count.toString()
-                        updatedValTv.text = if (ok) "0 minutes ago" else "Failed (check network)"
+                        hero.setRules(adBlock.ruleCount())
+                        ruleValTv.text = adBlock.ruleCount().toString()
                     }
                 }
-            }
-            updatedValTv = uTv
-            addView(uRow)
+            })
         }
-        page.addView(filtersCard)
+        listsCard.addRow(ui.toggleRow("🔄", theme.green, "Auto-update daily", "Updates lists quietly in the background", adBlock.isAutoUpdate()) {
+            adBlock.setAutoUpdate(it)
+        })
+        val (rRow, rTv) = ui.valueRow("🧮", theme.gray, "Filter rules", adBlock.ruleCount().toString())
+        ruleValTv = rTv
+        listsCard.addRow(rRow)
+        val (uRow, uTv) = ui.valueRow("⬇️", theme.blue, "Update filters now", adBlock.lastUpdatedText()) {
+            updatedValTv.text = "Updating..."
+            adBlock.updateFiltersFromOisd { ok, count ->
+                runOnUiThread {
+                    ruleValTv.text = count.toString()
+                    hero.setRules(count)
+                    updatedValTv.text = if (ok) "Just now" else "Failed (check network)"
+                }
+            }
+        }
+        updatedValTv = uTv
+        listsCard.addRow(uRow)
+        page.addView(listsCard, ui.cardParams())
 
-        // DATA CARD
-        sectionHeader("DATA")
+        // HOMEPAGE
+        page.addView(ui.section("HOMEPAGE"))
+        val homeCard = ui.card()
+        homeCard.addRow(ui.valueRow("🔖", theme.orange, "Add current page to Home", "Bookmark") {
+            val tab = currentTab()
+            if (tab != null && !isHomeUrl(tab.url) && tab.url.startsWith("http")) {
+                val list = getBookmarks().toMutableList()
+                val alreadyExists = list.any { it.url.trimEnd('/').equals(tab.url.trimEnd('/'), ignoreCase = true) }
+                if (!alreadyExists) {
+                    list.add(BookmarkItem(tab.title.take(18), tab.url))
+                    saveBookmarks(list)
+                    reloadHomeTabs()
+                    Toast.makeText(this@MainActivity, "Added to Home bookmarks", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this@MainActivity, "Already bookmarked", Toast.LENGTH_SHORT).show()
+                }
+            } else {
+                Toast.makeText(this@MainActivity, "Open a website first", Toast.LENGTH_SHORT).show()
+            }
+        }.first)
+        homeCard.addRow(ui.valueRow("🖼️", theme.teal, "Homepage wallpaper", "Pick from gallery") {
+            dialog.dismiss()
+            pickWallpaperLauncher.launch("image/*")
+        }.first)
+        page.addView(homeCard, ui.cardParams())
+
+        // SECURITY
+        page.addView(ui.section("SECURITY"))
+        val secCard = ui.card()
+        secCard.addRow(ui.toggleRow("🔒", theme.green, "Lock private tabs", "Ask for fingerprint or PIN", lockPrivateTabs) {
+            lockPrivateTabs = it
+        })
+        page.addView(secCard, ui.cardParams())
+
+        // DATA
+        page.addView(ui.section("DATA"))
         lateinit var historyCountTv: TextView
-        val dataCard = hyperCard().apply {
-            val activeDl = downloadHelper.activeCount()
-            val totalDl = downloadHelper.getAllRecords().size
-            val dlLabel = if (activeDl > 0) "$activeDl active • $totalDl total ›" else "$totalDl items ›"
-            addView(valueRow("Downloads", dlLabel) {
-                dialog.dismiss()
-                openDownloadsScreen()
-            }.first)
-
-            val (hRow, hTv) = valueRow("Browsing history", "${getHistory().size} sites ›") {
-                openHistoryDialog(dialog) {
-                    historyCountTv.text = "${getHistory().size} sites ›"
-                }
+        val dataCard = ui.card()
+        val activeDl = downloadHelper.activeCount()
+        val totalDl = downloadHelper.getAllRecords().size
+        val dlLabel = if (activeDl > 0) "$activeDl active • $totalDl total" else "$totalDl items"
+        dataCard.addRow(ui.valueRow("📥", theme.blue, "Downloads", dlLabel) {
+            dialog.dismiss()
+            openDownloadsScreen()
+        }.first)
+        val (hRow, hTv) = ui.valueRow("🕘", theme.purple, "Browsing history", "${getHistory().size} sites") {
+            openHistoryDialog(dialog) {
+                historyCountTv.text = "${getHistory().size} sites"
             }
-            historyCountTv = hTv
-            addView(hRow)
-
-            addView(valueRow("Clear cache", "") {
-                tabs.forEach { it.webView.clearCache(true) }
-                Toast.makeText(this@MainActivity, "Cache cleared", Toast.LENGTH_SHORT).show()
-            }.first)
-            addView(valueRow("Clear cookies & site data", "") {
-                CookieManager.getInstance().removeAllCookies(null)
-                WebStorage.getInstance().deleteAllData()
-                Toast.makeText(this@MainActivity, "Cookies & site data cleared", Toast.LENGTH_SHORT).show()
-            }.first)
-            val clearAll = TextView(this@MainActivity).apply {
-                text = "Clear browsing data"
-                textSize = 16f
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor("#E53935"))
-                setPadding(0, 26, 0, 26)
-                setOnClickListener {
-                    tabs.forEach {
-                        it.webView.clearCache(true)
-                        it.webView.clearHistory()
-                    }
-                    saveHistory(emptyList())
-                    historyCountTv.text = "0 sites ›"
-                    CookieManager.getInstance().removeAllCookies(null)
-                    WebStorage.getInstance().deleteAllData()
-                    Toast.makeText(this@MainActivity, "All browsing data cleared", Toast.LENGTH_SHORT).show()
-                }
-            }
-            addView(clearAll)
         }
-        page.addView(dataCard)
+        historyCountTv = hTv
+        dataCard.addRow(hRow)
+        dataCard.addRow(ui.valueRow("🧹", theme.teal, "Clear cache", "") {
+            tabs.forEach { it.webView.clearCache(true) }
+            Toast.makeText(this@MainActivity, "Cache cleared", Toast.LENGTH_SHORT).show()
+        }.first)
+        dataCard.addRow(ui.valueRow("🧼", theme.orange, "Clear cookies & site data", "") {
+            CookieManager.getInstance().removeAllCookies(null)
+            WebStorage.getInstance().deleteAllData()
+            Toast.makeText(this@MainActivity, "Cookies & site data cleared", Toast.LENGTH_SHORT).show()
+        }.first)
+        dataCard.addRow(ui.dangerRow("Clear browsing data") {
+            tabs.forEach {
+                it.webView.clearCache(true)
+                it.webView.clearHistory()
+            }
+            saveHistory(emptyList())
+            historyCountTv.text = "0 sites"
+            CookieManager.getInstance().removeAllCookies(null)
+            WebStorage.getInstance().deleteAllData()
+            Toast.makeText(this@MainActivity, "All browsing data cleared", Toast.LENGTH_SHORT).show()
+        })
+        page.addView(dataCard, ui.cardParams())
 
-        // ABOUT & UPDATES CARD
-        sectionHeader("ABOUT")
+        // ABOUT
+        page.addView(ui.section("ABOUT"))
         lateinit var updateStatusTv: TextView
-        val aboutCard = hyperCard().apply {
-            addView(valueRow("Browser", "Zero Browser v1.2.6").first)
-            addView(valueRow("Developer", "GUM SEI").first)
-            addView(valueRow("GitHub", "github.com/Abinpj1") {
-                dialog.dismiss()
-                currentTab()?.let { loadUrlInTab(it, "https://github.com/Abinpj1") }
-            }.first)
-            val (updRow, updTv) = valueRow("Check for updates", "Tap to check") {
-                updateStatusTv.text = "Checking..."
-                checkGithubUpdates { msg, releaseUrl ->
-                    runOnUiThread {
-                        updateStatusTv.text = msg
-                        if (releaseUrl != null) {
-                            dialog.dismiss()
-                            currentTab()?.let { loadUrlInTab(it, releaseUrl) }
-                        }
+        val aboutCard = ui.card()
+        aboutCard.addRow(ui.valueRow("ℹ️", theme.gray, "Browser", "Zero Browser v1.2.6").first)
+        aboutCard.addRow(ui.valueRow("👤", theme.gray, "Developer", "GUM SEI").first)
+        aboutCard.addRow(ui.valueRow("🌐", theme.blue, "GitHub", "github.com/Abinpj1") {
+            dialog.dismiss()
+            currentTab()?.let { loadUrlInTab(it, "https://github.com/Abinpj1") }
+        }.first)
+        val (updRow, updTv) = ui.valueRow("🔔", theme.green, "Check for updates", "Tap to check") {
+            updateStatusTv.text = "Checking..."
+            checkGithubUpdates { msg, releaseUrl ->
+                runOnUiThread {
+                    updateStatusTv.text = msg
+                    if (releaseUrl != null) {
+                        dialog.dismiss()
+                        currentTab()?.let { loadUrlInTab(it, releaseUrl) }
                     }
                 }
             }
-            updateStatusTv = updTv
-            addView(updRow)
         }
-        page.addView(aboutCard)
+        updateStatusTv = updTv
+        aboutCard.addRow(updRow)
+        page.addView(aboutCard, ui.cardParams())
 
         scroll.addView(page)
         dialog.setContentView(scroll)
+        dialog.setOnKeyListener { _, keyCode, event ->
+            if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+                closeSettings()
+                true
+            } else {
+                false
+            }
+        }
         dialog.show()
+        ui.animateIn(scroll, page)
     }
 
     private fun openHistoryDialog(
