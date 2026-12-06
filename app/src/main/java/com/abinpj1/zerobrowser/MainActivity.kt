@@ -261,6 +261,22 @@ class MainActivity : AppCompatActivity() {
         })();
     """.trimIndent()
 
+    /** Addresses like /pop?url=https://... that sites use to push you to an ad. */
+    private fun isAdRedirectUrl(uri: Uri): Boolean {
+        val first = (uri.path ?: "").trim('/').substringBefore('/').lowercase()
+        val adLike = first == "pop" || first == "popup" || first == "popunder" ||
+            first == "pop-under" || first == "adclick" || first == "ad-click"
+        if (!adLike) return false
+        return try {
+            uri.queryParameterNames.any { name ->
+                val v = uri.getQueryParameter(name) ?: ""
+                v.startsWith("http://") || v.startsWith("https://")
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun isHomeUrl(u: String?): Boolean {
         if (u.isNullOrBlank()) return false
         val clean = u.trimEnd('/')
@@ -1458,7 +1474,7 @@ class MainActivity : AppCompatActivity() {
                 setSupportZoom(true)
                 builtInZoomControls = true
                 displayZoomControls = false
-                setSupportMultipleWindows(false)
+                setSupportMultipleWindows(true)
                 javaScriptCanOpenWindowsAutomatically = false
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                 if (isPrivate) cacheMode = WebSettings.LOAD_NO_CACHE
@@ -1499,11 +1515,59 @@ class MainActivity : AppCompatActivity() {
                     isUserGesture: Boolean,
                     resultMsg: android.os.Message?
                 ): Boolean {
-                    if (popupBlockOn) {
+                    if (view == null || resultMsg == null) return false
+                    val hit = view.hitTestResult.type
+                    val tappedLink = hit == WebView.HitTestResult.SRC_ANCHOR_TYPE ||
+                        hit == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE
+
+                    // A page script opened a window (a pop-under ad) and you did not tap a link: block it.
+                    // The page you are on stays exactly as it is, so the video keeps playing.
+                    if (popupBlockOn && !(isUserGesture && tappedLink)) {
                         adBlock.recordPopupBlocked()
                         return false
                     }
-                    return super.onCreateWindow(view, isDialog, isUserGesture, resultMsg)
+
+                    // A real link that wants a new window: open it in this tab instead
+                    val transport = resultMsg.obj as? WebView.WebViewTransport ?: return false
+                    val temp = WebView(view.context)
+                    var handled = false
+
+                    fun openHere(target: String?) {
+                        if (handled || target.isNullOrBlank() || target == "about:blank") return
+                        handled = true
+                        val host = Uri.parse(target).host ?: ""
+                        if (popupBlockOn && adBlockOn && adBlock.isBlocked(host)) {
+                            adBlock.recordPopupBlocked()
+                        } else {
+                            view.post { view.loadUrl(target) }
+                        }
+                        view.post { temp.destroy() }
+                    }
+
+                    temp.webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(
+                            v: WebView?,
+                            request: WebResourceRequest?
+                        ): Boolean {
+                            openHere(request?.url?.toString())
+                            return true
+                        }
+
+                        override fun onPageStarted(v: WebView?, url: String?, favicon: Bitmap?) {
+                            openHere(url)
+                        }
+                    }
+                    transport.webView = temp
+                    resultMsg.sendToTarget()
+
+                    // If nothing ever arrives, do not keep the helper view alive
+                    view.postDelayed({
+                        if (!handled) {
+                            handled = true
+                            temp.destroy()
+                        }
+                    }, 8000L)
+                    return true
                 }
             }
 
@@ -1577,6 +1641,10 @@ class MainActivity : AppCompatActivity() {
 
                     if (popupBlockOn) {
                         val newHost = targetUri.host ?: ""
+                        if (isAdRedirectUrl(targetUri)) {
+                            adBlock.recordPopupBlocked()
+                            return true
+                        }
                         if (adBlockOn && adBlock.isBlocked(newHost)) {
                             adBlock.recordPopupBlocked()
                             return true
