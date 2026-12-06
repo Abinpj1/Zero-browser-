@@ -48,7 +48,8 @@ class MainActivity : AppCompatActivity() {
         val webView: WebView,
         val isPrivate: Boolean = false,
         var title: String = "Home",
-        var url: String = HOME_INTERNAL_URL
+        var url: String = HOME_INTERNAL_URL,
+        var needsLoad: Boolean = false // restored private tabs load only when you open them
     )
 
     data class BookmarkItem(
@@ -78,8 +79,26 @@ class MainActivity : AppCompatActivity() {
     private var navBackCell: View? = null
     private var navForwardCell: View? = null
 
-    private val tabs = mutableListOf<TabItem>()
-    private var activeIndex = 0
+    // Normal tabs and private tabs live in two separate lists.
+    private val normalTabList = mutableListOf<TabItem>()
+    private val privateTabList = mutableListOf<TabItem>()
+    private var inPrivateMode = false
+    private var activeNormalIndex = 0
+    private var activePrivateIndex = 0
+    private var privateTabsRestored = false
+
+    // Everything that used "tabs" before now means the tabs of the mode you are in
+    private val tabs: MutableList<TabItem>
+        get() = if (inPrivateMode) privateTabList else normalTabList
+
+    private val allTabs: List<TabItem>
+        get() = normalTabList + privateTabList
+
+    private var activeIndex: Int
+        get() = if (inPrivateMode) activePrivateIndex else activeNormalIndex
+        set(value) {
+            if (inPrivateMode) activePrivateIndex = value else activeNormalIndex = value
+        }
     private var lastTouchTime = 0L
     private var lastBarToggleTime = 0L
     private var barsVisible = true
@@ -105,15 +124,9 @@ class MainActivity : AppCompatActivity() {
         get() = prefs.getBoolean("block_3p_cookies", true)
         set(v) = prefs.edit().putBoolean("block_3p_cookies", v).apply()
 
-    private var lockPrivateTabs
-        get() = prefs.getBoolean("lock_private", false)
-        set(v) = prefs.edit().putBoolean("lock_private", v).apply()
-
     private var homeBgCustomDataUrl
         get() = prefs.getString("home_bg_custom", "") ?: ""
         set(v) = prefs.edit().putString("home_bg_custom", v).apply()
-
-    private var isPrivateUnlocked = false
 
     private val extraCosmeticJs = """
         (function() {
@@ -289,12 +302,17 @@ class MainActivity : AppCompatActivity() {
         } else if (!restoreSavedTabs(switchToRestored = true)) {
             createNewTab(HOME_INTERNAL_URL, isPrivate = false)
         }
+        // Private tabs come back too, but stay hidden and locked until you use your fingerprint
+        restorePrivateTabs()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 val wv = currentTab()?.webView
                 if (wv != null && wv.canGoBack()) {
                     wv.goBack()
+                } else if (inPrivateMode) {
+                    // Back at the start of a private tab leaves Private, it never closes the tab
+                    exitPrivateMode()
                 } else if (tabs.size > 1) {
                     closeTab(activeIndex)
                 } else {
@@ -311,32 +329,160 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStop() {
         super.onStop()
+        // Leaving the app locks Private again: coming back needs the fingerprint
+        if (inPrivateMode && !isChangingConfigurations) {
+            exitPrivateMode()
+        }
         persistOpenTabs()
     }
 
     private fun persistOpenTabs() {
         try {
-            val normalTabs = tabs.filter { !it.isPrivate }
-            if (normalTabs.isEmpty()) {
+            val normal = normalTabList
+            if (normal.isEmpty()) {
                 prefs.edit().remove("saved_tabs_json").putInt("saved_active_tab", 0).apply()
+            } else {
+                val arr = JSONArray()
+                normal.forEach { tab ->
+                    val safeUrl = if (isHomeUrl(tab.url)) HOME_INTERNAL_URL else tab.url
+                    arr.put(JSONObject().apply {
+                        put("url", safeUrl)
+                        put("title", tab.title)
+                    })
+                }
+                prefs.edit()
+                    .putString("saved_tabs_json", arr.toString())
+                    .putInt("saved_active_tab", activeNormalIndex.coerceIn(0, normal.lastIndex))
+                    .apply()
+            }
+        } catch (_: Exception) {
+        }
+        persistPrivateTabs()
+    }
+
+    // ---------------- Private tabs: saved, but locked with a phone key ----------------
+
+    private fun privateKey(): javax.crypto.SecretKey {
+        val alias = "zero_private_tabs_key"
+        val ks = java.security.KeyStore.getInstance("AndroidKeyStore")
+        ks.load(null)
+        val existing = ks.getKey(alias, null)
+        if (existing is javax.crypto.SecretKey) return existing
+        val gen = javax.crypto.KeyGenerator.getInstance(
+            android.security.keystore.KeyProperties.KEY_ALGORITHM_AES,
+            "AndroidKeyStore"
+        )
+        gen.init(
+            android.security.keystore.KeyGenParameterSpec.Builder(
+                alias,
+                android.security.keystore.KeyProperties.PURPOSE_ENCRYPT or
+                    android.security.keystore.KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+        )
+        return gen.generateKey()
+    }
+
+    private fun encryptPrivate(plain: String): String {
+        val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, privateKey())
+        val iv = cipher.iv
+        val enc = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+        return android.util.Base64.encodeToString(iv, android.util.Base64.NO_WRAP) + ":" +
+            android.util.Base64.encodeToString(enc, android.util.Base64.NO_WRAP)
+    }
+
+    private fun decryptPrivate(blob: String): String {
+        val parts = blob.split(":")
+        val iv = android.util.Base64.decode(parts[0], android.util.Base64.NO_WRAP)
+        val enc = android.util.Base64.decode(parts[1], android.util.Base64.NO_WRAP)
+        val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(
+            javax.crypto.Cipher.DECRYPT_MODE,
+            privateKey(),
+            javax.crypto.spec.GCMParameterSpec(128, iv)
+        )
+        return String(cipher.doFinal(enc), Charsets.UTF_8)
+    }
+
+    private fun persistPrivateTabs() {
+        if (!privateTabsRestored) return
+        try {
+            if (privateTabList.isEmpty()) {
+                prefs.edit().remove("saved_private_tabs_enc").apply()
                 return
             }
             val arr = JSONArray()
-            var savedActive = 0
-            val current = currentTab()
-            normalTabs.forEachIndexed { idx, tab ->
-                if (tab == current) savedActive = idx
+            privateTabList.forEach { tab ->
                 val safeUrl = if (isHomeUrl(tab.url)) HOME_INTERNAL_URL else tab.url
                 arr.put(JSONObject().apply {
                     put("url", safeUrl)
                     put("title", tab.title)
                 })
             }
-            prefs.edit()
-                .putString("saved_tabs_json", arr.toString())
-                .putInt("saved_active_tab", savedActive)
-                .apply()
+            val obj = JSONObject().apply {
+                put("active", activePrivateIndex.coerceIn(0, privateTabList.lastIndex))
+                put("tabs", arr)
+            }
+            prefs.edit().putString("saved_private_tabs_enc", encryptPrivate(obj.toString())).apply()
         } catch (_: Exception) {
+        }
+    }
+
+    private fun restorePrivateTabs() {
+        try {
+            val blob = prefs.getString("saved_private_tabs_enc", null)
+            if (!blob.isNullOrEmpty()) {
+                val obj = JSONObject(decryptPrivate(blob))
+                val arr = obj.getJSONArray("tabs")
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    val url = o.optString("url", HOME_INTERNAL_URL).ifBlank { HOME_INTERNAL_URL }
+                    createNewTab(
+                        url,
+                        isPrivate = true,
+                        autoSwitch = false,
+                        initialTitle = o.optString("title", "Home"),
+                        deferLoad = true
+                    )
+                }
+                activePrivateIndex = obj.optInt("active", 0)
+                    .coerceIn(0, (privateTabList.size - 1).coerceAtLeast(0))
+            }
+        } catch (_: Exception) {
+        }
+        privateTabsRestored = true
+    }
+
+    private fun setPrivateMode(on: Boolean) {
+        inPrivateMode = on
+        privateTabList.forEach {
+            if (on) it.webView.onResume() else it.webView.onPause()
+        }
+    }
+
+    /** Opens the private area. The fingerprint is asked EVERY time. */
+    private fun enterPrivateMode() {
+        authenticatePrivate {
+            setPrivateMode(true)
+            if (privateTabList.isEmpty()) {
+                createNewTab(HOME_INTERNAL_URL, isPrivate = true)
+            } else {
+                switchToTab(activePrivateIndex.coerceIn(0, privateTabList.lastIndex))
+            }
+        }
+    }
+
+    /** Back to normal tabs. Private tabs stay alive and saved, just hidden. */
+    private fun exitPrivateMode() {
+        setPrivateMode(false)
+        if (normalTabList.isEmpty()) {
+            createNewTab(HOME_INTERNAL_URL, isPrivate = false)
+        } else {
+            switchToTab(activeNormalIndex.coerceIn(0, normalTabList.lastIndex))
         }
     }
 
@@ -751,10 +897,14 @@ class MainActivity : AppCompatActivity() {
         val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
 
         row1.addView(makeTile("➕", theme.blue, "New tab").first.apply {
-            attachBounceClick { closeThen { createNewTab(HOME_INTERNAL_URL, isPrivate = false) } }
+            attachBounceClick { closeThen { createNewTab(HOME_INTERNAL_URL, isPrivate = inPrivateMode) } }
         })
         row1.addView(makeTile("🕶️", theme.purple, "Private").first.apply {
-            attachBounceClick { closeThen { createNewTab(HOME_INTERNAL_URL, isPrivate = true) } }
+            attachBounceClick {
+                closeThen {
+                    if (inPrivateMode) createNewTab(HOME_INTERNAL_URL, isPrivate = true) else enterPrivateMode()
+                }
+            }
         })
         row1.addView(makeTile("🔖", theme.orange, "Bookmark").first.apply {
             attachBounceClick { closeThen { addCurrentPageToHome() } }
@@ -1146,7 +1296,7 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun reportMediaTyped(mediaUrl: String, frameUrl: String, kind: String) {
-            val tabSnapshot = tabs.find { it.id == ownerTabId }
+            val tabSnapshot = allTabs.find { it.id == ownerTabId }
             videoSniffer.reportFromJs(
                 tabId = ownerTabId,
                 pageTitle = tabSnapshot?.title ?: "Stream",
@@ -1204,7 +1354,8 @@ class MainActivity : AppCompatActivity() {
         url: String,
         isPrivate: Boolean,
         autoSwitch: Boolean = true,
-        initialTitle: String = "Home"
+        initialTitle: String = "Home",
+        deferLoad: Boolean = false
     ) {
         val tabId = System.nanoTime()
         val wv = WebView(this).apply {
@@ -1332,7 +1483,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 override fun onReceivedTitle(view: WebView?, title: String?) {
-                    val t = tabs.find { it.webView == view }
+                    val t = allTabs.find { it.webView == view }
                     if (t != null && !isHomeUrl(t.url) && !title.isNullOrBlank()) {
                         t.title = title
                         if (!t.isPrivate && t.url.startsWith("http")) {
@@ -1358,7 +1509,7 @@ class MainActivity : AppCompatActivity() {
 
             webViewClient = object : WebViewClient() {
                 override fun onPageStarted(view: WebView?, pageUrl: String?, favicon: Bitmap?) {
-                    val tab = tabs.find { it.webView == view }
+                    val tab = allTabs.find { it.webView == view }
                     val actualUrl = if (pageUrl == "about:blank" || isHomeUrl(pageUrl) || (tab != null && isHomeUrl(tab.url) && pageUrl == HOME_BASE_URL)) {
                         HOME_INTERNAL_URL
                     } else {
@@ -1389,7 +1540,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 override fun onPageFinished(view: WebView?, pageUrl: String?) {
-                    val tab = tabs.find { it.webView == view }
+                    val tab = allTabs.find { it.webView == view }
                     if (view == currentTab()?.webView) updateNavButtons()
                     if (!isHomeUrl(tab?.url) && !isHomeUrl(pageUrl)) {
                         view?.evaluateJavascript(mediaSnifferHookJs, null)
@@ -1453,7 +1604,7 @@ class MainActivity : AppCompatActivity() {
                             return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                         }
 
-                        val tabSnapshot = tabs.find { it.id == tabId }
+                        val tabSnapshot = allTabs.find { it.id == tabId }
                         videoSniffer.inspectRequest(
                             tabId = tabId,
                             pageTitle = tabSnapshot?.title ?: "Stream",
@@ -1474,12 +1625,19 @@ class MainActivity : AppCompatActivity() {
         }
 
         val tab = TabItem(id = tabId, webView = wv, isPrivate = isPrivate, title = initialTitle, url = url)
-        tabs.add(tab)
-        tabCountBtn.text = tabs.size.toString()
+        val list = if (isPrivate) privateTabList else normalTabList
+        list.add(tab)
         if (autoSwitch) {
-            switchToTab(tabs.lastIndex)
+            // A new tab opens in its own world (normal tabs or private tabs)
+            if (inPrivateMode != isPrivate) setPrivateMode(isPrivate)
+            switchToTab(list.lastIndex)
         }
-        loadUrlInTab(tab, url)
+        tabCountBtn.text = tabs.size.toString()
+        if (deferLoad) {
+            tab.needsLoad = true
+        } else {
+            loadUrlInTab(tab, url)
+        }
         persistOpenTabs()
     }
 
@@ -1507,21 +1665,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun reloadHomeTabs() {
-        tabs.filter { isHomeUrl(it.url) || isHomeUrl(it.webView.url) }
+        allTabs.filter { isHomeUrl(it.url) || isHomeUrl(it.webView.url) }
             .forEach { loadUrlInTab(it, HOME_INTERNAL_URL) }
     }
 
     private fun switchToTab(index: Int) {
         if (index !in tabs.indices) return
         val target = tabs[index]
-        if (target.isPrivate && lockPrivateTabs && !isPrivateUnlocked) {
-            authenticatePrivate {
-                isPrivateUnlocked = true
-                switchToTab(index)
-            }
-            return
-        }
         activeIndex = index
+        if (target.needsLoad) {
+            target.needsLoad = false
+            loadUrlInTab(target, target.url)
+        }
         setBarsVisible(true, force = true)
         resetPullIndicator()
         webContainer.removeAllViews()
@@ -1552,11 +1707,16 @@ class MainActivity : AppCompatActivity() {
 
     private fun closeTab(index: Int) {
         if (index !in tabs.indices) return
+        val wasPrivate = inPrivateMode
         val removed = tabs.removeAt(index)
         videoSniffer.clearTab(removed.id)
         removed.webView.destroy()
         if (tabs.isEmpty()) {
-            createNewTab(HOME_INTERNAL_URL, isPrivate = false)
+            if (wasPrivate) {
+                exitPrivateMode()
+            } else {
+                createNewTab(HOME_INTERNAL_URL, isPrivate = false)
+            }
         } else {
             switchToTab((index - 1).coerceAtLeast(0))
         }
@@ -2036,7 +2196,7 @@ body {
         })
         blockingCard.addRow(ui.toggleRow("🍪", theme.orange, "Block 3rd-party cookies", "Stops cross-site tracking", block3pCookies) { enabled ->
             block3pCookies = enabled
-            tabs.forEach { CookieManager.getInstance().setAcceptThirdPartyCookies(it.webView, !enabled) }
+            allTabs.forEach { CookieManager.getInstance().setAcceptThirdPartyCookies(it.webView, !enabled) }
         })
         page.addView(blockingCard, ui.cardParams())
 
@@ -2107,14 +2267,6 @@ body {
         }.first)
         page.addView(homeCard, ui.cardParams())
 
-        // SECURITY
-        page.addView(ui.section("SECURITY"))
-        val secCard = ui.card()
-        secCard.addRow(ui.toggleRow("🔒", theme.green, "Lock private tabs", "Ask for fingerprint or PIN", lockPrivateTabs) {
-            lockPrivateTabs = it
-        })
-        page.addView(secCard, ui.cardParams())
-
         // DATA
         page.addView(ui.section("DATA"))
         lateinit var historyCountTv: TextView
@@ -2134,7 +2286,7 @@ body {
         historyCountTv = hTv
         dataCard.addRow(hRow)
         dataCard.addRow(ui.valueRow("🧹", theme.teal, "Clear cache", "") {
-            tabs.forEach { it.webView.clearCache(true) }
+            allTabs.forEach { it.webView.clearCache(true) }
             Toast.makeText(this@MainActivity, "Cache cleared", Toast.LENGTH_SHORT).show()
         }.first)
         dataCard.addRow(ui.valueRow("🧼", theme.orange, "Clear cookies & site data", "") {
@@ -2143,7 +2295,7 @@ body {
             Toast.makeText(this@MainActivity, "Cookies & site data cleared", Toast.LENGTH_SHORT).show()
         }.first)
         dataCard.addRow(ui.dangerRow("Clear browsing data") {
-            tabs.forEach {
+            allTabs.forEach {
                 it.webView.clearCache(true)
                 it.webView.clearHistory()
             }
@@ -2353,6 +2505,7 @@ body {
     }
 
     private fun openTabSwitcherDialog() {
+        val sheetPrivate = inPrivateMode
         val theme = HyperTheme.from(this)
         val ui = HyperUi(this, theme)
         val dialog = Dialog(this)
@@ -2394,21 +2547,21 @@ body {
             setPadding(ui.dp(4), 0, 0, ui.dp(14))
         }
         val titleTv = TextView(this).apply {
-            text = "Tabs (${tabs.size})"
+            text = if (sheetPrivate) "🕶 Private tabs (${tabs.size})" else "Tabs (${tabs.size})"
             textSize = 22f
             setTypeface(null, Typeface.BOLD)
             setTextColor(theme.text)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         val privateBtn = TextView(this).apply {
-            text = "🕶 Private"
+            text = if (sheetPrivate) "Normal tabs" else "🕶 Private"
             textSize = 13f
             setTypeface(null, Typeface.BOLD)
             setTextColor(theme.text)
             background = roundBg(theme.card, ui.dpf(18))
             setPadding(ui.dp(14), ui.dp(9), ui.dp(14), ui.dp(9))
             hyperPress(0.9f)
-            setOnClickListener { closeThen { createNewTab(HOME_INTERNAL_URL, isPrivate = true) } }
+            setOnClickListener { closeThen { if (sheetPrivate) exitPrivateMode() else enterPrivateMode() } }
         }
         val newBtn = TextView(this).apply {
             text = "+ New"
@@ -2418,7 +2571,7 @@ body {
             background = roundBg(theme.accent, ui.dpf(18))
             setPadding(ui.dp(16), ui.dp(9), ui.dp(16), ui.dp(9))
             hyperPress(0.9f)
-            setOnClickListener { closeThen { createNewTab(HOME_INTERNAL_URL, isPrivate = false) } }
+            setOnClickListener { closeThen { createNewTab(HOME_INTERNAL_URL, isPrivate = sheetPrivate) } }
         }
         header.addView(titleTv)
         header.addView(privateBtn)
@@ -2435,7 +2588,7 @@ body {
 
         fun renderTabs(animate: Boolean) {
             listBox.removeAllViews()
-            titleTv.text = "Tabs (${tabs.size})"
+            titleTv.text = if (sheetPrivate) "🕶 Private tabs (${tabs.size})" else "Tabs (${tabs.size})"
             tabs.forEachIndexed { idx, tab ->
                 val isActive = idx == activeIndex
                 val cardColor = if (tab.isPrivate) 0xFF1E1E1E.toInt() else theme.card
@@ -2507,7 +2660,7 @@ body {
                         .setDuration(200)
                         .withEndAction {
                             closeTab(idx)
-                            renderTabs(false)
+                            if (sheetPrivate && !inPrivateMode) dialog.dismiss() else renderTabs(false)
                         }
                         .start()
                 }
@@ -2552,13 +2705,29 @@ body {
             .start()
     }
 
+    /** Fingerprint only: no PIN, no pattern, no password. Asked every single time. */
     private fun authenticatePrivate(onSuccess: () -> Unit) {
-        val bm = BiometricManager.from(this)
-        if (bm.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK or BiometricManager.Authenticators.DEVICE_CREDENTIAL)
-            != BiometricManager.BIOMETRIC_SUCCESS
-        ) {
-            onSuccess()
-            return
+        val strong = BiometricManager.Authenticators.BIOMETRIC_STRONG
+        when (BiometricManager.from(this).canAuthenticate(strong)) {
+            BiometricManager.BIOMETRIC_SUCCESS -> {
+                // ready, show the fingerprint prompt below
+            }
+            BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED -> {
+                Toast.makeText(
+                    this,
+                    "Add a fingerprint in your phone Settings first. Private tabs open with fingerprint only.",
+                    Toast.LENGTH_LONG
+                ).show()
+                return
+            }
+            else -> {
+                Toast.makeText(
+                    this,
+                    "Fingerprint unlock is not available on this phone, so Private tabs stay locked.",
+                    Toast.LENGTH_LONG
+                ).show()
+                return
+            }
         }
         val prompt = BiometricPrompt(
             this,
@@ -2570,11 +2739,10 @@ body {
             }
         )
         val info = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("Unlock Private Tabs")
-            .setSubtitle("Verify phone lock to access private tabs")
-            .setAllowedAuthenticators(
-                BiometricManager.Authenticators.BIOMETRIC_WEAK or BiometricManager.Authenticators.DEVICE_CREDENTIAL
-            )
+            .setTitle("Private tabs")
+            .setSubtitle("Touch the fingerprint sensor to unlock")
+            .setAllowedAuthenticators(strong)
+            .setNegativeButtonText("Cancel")
             .build()
         prompt.authenticate(info)
     }
